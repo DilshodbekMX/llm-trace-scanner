@@ -1,0 +1,7 @@
+- id: llm-trace-scan
+  name: LLM trace scan
+  description: Stop a commit that adds traces of AI coding assistants
+  entry: llm-scan diff --staged
+  language: python
+  pass_filenames: false
+  always_run: true

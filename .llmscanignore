@@ -1,0 +1,5 @@
+# This project is full of examples of what it looks for.
+README.md:*
+src/llmscan/*:*
+tests/*:*
+tester/*:*

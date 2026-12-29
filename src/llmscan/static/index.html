@@ -1,0 +1,325 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="token" content="{{TOKEN}}">
+<meta name="start" content="{{START}}">
+<title>LLM Trace Scanner</title>
+<link rel="icon" href="/icon.svg">
+<link rel="preload" href="/fonts/plex-sans.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="preload" href="/fonts/jetbrains-mono.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="/style.css">
+<script src="/theme.js"></script>
+<script type="module" src="/app.js"></script>
+</head>
+<body>
+<svg class="sprite" aria-hidden="true">
+  <symbol id="i-scan" viewBox="0 0 24 24"><path d="M4 8V6a2 2 0 0 1 2-2h2M16 4h2a2 2 0 0 1 2 2v2M20 16v2a2 2 0 0 1-2 2h-2M8 20H6a2 2 0 0 1-2-2v-2M7.5 12h9"/></symbol>
+  <symbol id="i-settings" viewBox="0 0 24 24"><path d="M4 7.5h8.5M17 7.5h3M4 16.5h3M11.5 16.5H20"/><circle cx="14.7" cy="7.5" r="2.3"/><circle cx="9.3" cy="16.5" r="2.3"/></symbol>
+  <symbol id="i-about" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.5"/><path d="M12 11.5v4.7M12 7.9v.1"/></symbol>
+  <symbol id="i-folder" viewBox="0 0 24 24"><path d="M3.5 7.5a2 2 0 0 1 2-2h3.8l2.2 2.5h7a2 2 0 0 1 2 2v6.5a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2z"/></symbol>
+  <symbol id="i-file" viewBox="0 0 24 24"><path d="M6.5 3.5H13L18 8.5V20.5H6.5zM13 3.5V8.5h5"/></symbol>
+  <symbol id="i-backup" viewBox="0 0 24 24"><path d="M3.5 5h17v4.5h-17zM5.5 9.5V19h13V9.5M10 13.5h4"/></symbol>
+  <symbol id="i-erase" viewBox="0 0 24 24"><path d="m8.5 19-4.5-4.5a1.6 1.6 0 0 1 0-2.2L12 4.2a1.6 1.6 0 0 1 2.2 0L19.3 9.3a1.6 1.6 0 0 1 0 2.2L11.8 19zM8 8.3l7.3 7.3M8.5 19H20"/></symbol>
+  <symbol id="i-cut" viewBox="0 0 24 24"><circle cx="6" cy="6.5" r="2.5"/><circle cx="6" cy="17.5" r="2.5"/><path d="M19.5 5 8.1 16M14.3 13.8 19.5 19M8.1 8l3.7 3.6"/></symbol>
+  <symbol id="i-see" viewBox="0 0 24 24"><path d="M2.5 12S6 5.5 12 5.5 21.5 12 21.5 12 18 18.5 12 18.5 2.5 12 2.5 12Z"/><circle cx="12" cy="12" r="2.8"/></symbol>
+  <symbol id="i-search" viewBox="0 0 24 24"><circle cx="11" cy="11" r="6"/><path d="m20 20-4.7-4.7"/></symbol>
+  <symbol id="i-right" viewBox="0 0 24 24"><path d="m9.5 6 6 6-6 6"/></symbol>
+  <symbol id="i-left" viewBox="0 0 24 24"><path d="m14.5 6-6 6 6 6"/></symbol>
+  <symbol id="i-up" viewBox="0 0 24 24"><path d="m6 14.5 6-6 6 6"/></symbol>
+  <symbol id="i-down" viewBox="0 0 24 24"><path d="m6 9.5 6 6 6-6"/></symbol>
+  <symbol id="i-close" viewBox="0 0 24 24"><path d="M6.5 6.5l11 11M17.5 6.5l-11 11"/></symbol>
+  <symbol id="i-check" viewBox="0 0 24 24"><path d="m5 12.5 4.5 4.5L19 7.5"/></symbol>
+  <symbol id="i-alert" viewBox="0 0 24 24"><path d="M12 4 2.8 20h18.4L12 4ZM12 10v4.5M12 17.2v.1"/></symbol>
+  <symbol id="i-export" viewBox="0 0 24 24"><path d="M12 4v11M7.5 10.5 12 15l4.5-4.5M5 19.5h14"/></symbol>
+  <symbol id="i-copy" viewBox="0 0 24 24"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5.5 15H5a1.5 1.5 0 0 1-1.5-1.5V5A1.5 1.5 0 0 1 5 3.5h8.5A1.5 1.5 0 0 1 15 5v.5"/></symbol>
+  <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5.5v13M5.5 12h13"/></symbol>
+  <symbol id="i-undo" viewBox="0 0 24 24"><path d="M8.5 13.5 4 9l4.5-4.5M4 9h10a5.5 5.5 0 0 1 0 11h-3.5"/></symbol>
+  <symbol id="i-code" viewBox="0 0 24 24"><path d="m8.5 7.5-4.5 4.5 4.5 4.5M15.5 7.5l4.5 4.5-4.5 4.5"/></symbol>
+  <symbol id="i-sum" viewBox="0 0 24 24"><path d="M9.5 4.5 7.5 19.5M16.5 4.5l-2 15M4.5 9.5h15.5M4 14.5h15.5"/></symbol>
+  <symbol id="i-home" viewBox="0 0 24 24"><path d="M4 11.5 12 4.5l8 7V20h-5.5v-5.5h-5V20H4z"/></symbol>
+  <symbol id="i-git" viewBox="0 0 24 24"><circle cx="6.5" cy="6" r="2.2"/><circle cx="6.5" cy="18" r="2.2"/><circle cx="17.5" cy="8" r="2.2"/><path d="M6.5 8.2v7.6M17.5 10.2c0 4-6 3-10 6"/></symbol>
+  <symbol id="i-lock" viewBox="0 0 24 24"><rect x="5" y="11" width="14" height="9" rx="2"/><path d="M8.2 11V8a3.8 3.8 0 0 1 7.6 0v3"/></symbol>
+  <symbol id="i-sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3.8"/><path d="M12 3v2M12 19v2M3 12h2M19 12h2M5.6 5.6 7 7M17 17l1.4 1.4M5.6 18.4 7 17M17 7l1.4-1.4"/></symbol>
+  <symbol id="i-moon" viewBox="0 0 24 24"><path d="M20 14.5A8.5 8.5 0 0 1 9.5 4a8.5 8.5 0 1 0 10.5 10.5Z"/></symbol>
+  <symbol id="i-system" viewBox="0 0 24 24"><rect x="3.5" y="5" width="17" height="11.5" rx="2"/><path d="M9 20h6M12 16.5V20"/></symbol>
+</svg>
+
+<div class="side">
+  <a class="brand" href="#scan"><img src="/icon.svg" alt="" width="28" height="28"><span>LLM Trace Scanner</span></a>
+  <nav aria-label="Pages">
+    <a href="#scan"><svg><use href="#i-scan"/></svg>Scan</a>
+    <a href="#settings"><svg><use href="#i-settings"/></svg>Settings</a>
+    <a href="#about"><svg><use href="#i-about"/></svg>About</a>
+  </nav>
+  <div id="side-facets">
+    <section id="views-facet" hidden>
+      <h2>Results</h2>
+      <div id="views"></div>
+    </section>
+    <details id="facets" class="facets" open hidden>
+      <summary>Filters</summary>
+      <section id="tools-facet">
+        <h2>Tools</h2>
+        <div id="by-tool"></div>
+      </section>
+      <section id="folders-facet">
+        <h2>Folders</h2>
+        <div id="by-folder"></div>
+      </section>
+      <section>
+        <h2>Confidence</h2>
+        <div id="sure"></div>
+      </section>
+    </details>
+  </div>
+  <section id="recent" class="recent" hidden>
+    <h2>Recent folders</h2>
+    <ul id="recent-list"></ul>
+  </section>
+  <fieldset id="theme" class="segmented">
+    <legend class="sr">Colours</legend>
+    <label title="Light"><input type="radio" name="theme" value="light" aria-label="Light"><svg><use href="#i-sun"/></svg></label>
+    <label title="Dark"><input type="radio" name="theme" value="dark" aria-label="Dark"><svg><use href="#i-moon"/></svg></label>
+    <label title="Same as the system"><input type="radio" name="theme" value="" aria-label="Same as the system"><svg><use href="#i-system"/></svg></label>
+  </fieldset>
+</div>
+
+<main>
+<section id="view-scan" data-state="start">
+  <header class="hello">
+    <h1>Find the traces AI tools left in your project</h1>
+    <p>Files such as <code>CLAUDE.md</code>, comments such as <q>Generated by ChatGPT</q>, citation marks and links to shared chats. You see every change before it is made, and you can undo it.</p>
+  </header>
+
+  <form id="form" class="bar">
+    <label class="path-label" for="path">Project folder</label>
+    <div class="pathbox">
+      <svg><use href="#i-folder"/></svg>
+      <input id="path" class="mono" list="folders" placeholder="/home/you/project" autocomplete="off" spellcheck="false" required>
+      <datalist id="folders"></datalist>
+      <button type="button" id="browse" hidden>Browse</button>
+    </div>
+    <button type="button" id="tools-button" class="menu-button" popovertarget="tools-menu"><span>All tools</span></button>
+    <label class="skipbox"><span>Skip</span> <input id="exclude" class="mono" placeholder="derived, *.csv" autocomplete="off" spellcheck="false"></label>
+    <button id="go" class="primary"><span>Scan</span><kbd>Ctrl Enter</kbd></button>
+    <p id="applied" class="note"></p>
+  </form>
+
+  <div class="notices" role="status"></div>
+
+  <figure class="specimen">
+    <figcaption>
+      <span class="mono">shop/</span>
+      <span class="segmented">
+        <label><input type="radio" name="specimen" value="found" checked>Found</label>
+        <label><input type="radio" name="specimen" value="clean">After cleaning</label>
+      </span>
+    </figcaption>
+    <div class="sheet mono">
+      <div class="gone"><p><svg><use href="#i-folder"/></svg><span><mark>.cursor/</mark></span><em>moved to the backup</em></p></div>
+      <div class="gone"><p><svg><use href="#i-file"/></svg><span><mark>CLAUDE.md</mark></span><em>moved to the backup</em></p></div>
+      <h3><svg><use href="#i-file"/></svg>api/client.py</h3>
+      <div class="gone"><p data-line="1"><span><mark># Generated by ChatGPT</mark></span><em>removed</em></p></div>
+      <div><p data-line="2"><span>import requests</span></p></div>
+      <div><p data-line="3"><span></span></p></div>
+      <div><p data-line="4"><span>def fetch(url):</span></p></div>
+      <div class="gone"><p data-line="5"><span>    <mark># Claude yaratgan</mark></span><em>removed</em></p></div>
+      <div><p data-line="6"><span>    return requests.get(url, timeout=5)</span></p></div>
+      <h3><svg><use href="#i-file"/></svg>docs/notes.md</h3>
+      <div><p data-line="3"><span>Retries help on slow networks<mark>【4†source】</mark>.</span><em>removed</em></p></div>
+      <div><p data-line="4"><span>Checked by the lead<mark> (Claude Code)</mark>.</span><em>cut out if you tick it</em></p></div>
+    </div>
+  </figure>
+
+  <ol class="steps">
+    <li><b>Scan</b> reads the project and changes nothing. Traces show up while it runs.</li>
+    <li><b>Review</b> shows every change before it is made. Untick what you want to keep.</li>
+    <li><b>Clean</b> puts the originals in a backup first, so everything can be undone.</li>
+  </ol>
+
+  <section id="progress" class="progress" aria-label="Scan progress" hidden>
+    <p class="percent"><b id="percent"></b><span id="phase"></span></p>
+    <div class="track"><progress id="bar" aria-labelledby="phase"></progress><div id="ticks" class="ticks" aria-hidden="true"></div></div>
+    <p id="now" class="now mono"><span id="now-folder"></span><b id="now-file"></b></p>
+    <p id="numbers" class="numbers"></p>
+  </section>
+
+  <section id="none" class="none" hidden>
+    <svg><use href="#i-check"/></svg>
+    <h1></h1>
+    <p></p>
+  </section>
+
+  <section id="results" class="work" aria-labelledby="list-title" hidden>
+    <div class="list">
+      <header class="listhead">
+        <div id="main-views"></div>
+        <h1 id="list-title"></h1>
+        <p id="list-note" class="note"></p>
+        <div id="main-facets"></div>
+      </header>
+      <div class="listbar">
+        <label class="all" title="Tick all of these, or none"><input type="checkbox" id="all"><span id="chosen"></span></label>
+        <div class="search"><svg><use href="#i-search"/></svg><input type="search" id="search" placeholder="Filter" aria-label="Filter by path or text"><kbd>/</kbd></div>
+        <button type="button" id="export-button" class="menu-button" popovertarget="export-menu"><svg><use href="#i-export"/></svg><span>Export</span></button>
+        <button type="button" id="review" class="primary"></button>
+      </div>
+      <div id="filters" class="filters"></div>
+      <div id="groups"></div>
+      <div id="more" hidden></div>
+      <p id="nothing" class="more" hidden></p>
+      <p id="low-note" class="more" hidden></p>
+      <p id="summary" class="more"></p>
+    </div>
+    <aside id="detail" class="detail" aria-label="The result in its file"></aside>
+  </section>
+</section>
+
+<section id="view-settings" class="page" hidden>
+  <header class="pagehead">
+    <h1>Settings</h1>
+    <p id="settings-for"></p>
+    <div class="notices" role="status"></div>
+  </header>
+  <div id="settings-body" class="columns">
+    <form id="settings-form">
+      <section class="card">
+        <header><h2>What to scan</h2><p>Applies to every scan of this folder, on this page and in the terminal.</p></header>
+        <div class="fields">
+          <div class="field">
+            <span id="set-tools-label" class="label">Tools to look for</span>
+            <button type="button" id="set-tools" class="menu-button" popovertarget="set-tools-menu" aria-describedby="set-tools-label"><span>All tools</span></button>
+          </div>
+          <label class="field" for="set-exclude"><span class="label">Files and folders to skip</span>
+            <small>One per line, written as in <code>.gitignore</code>: <code>derived</code>, <code>*.csv</code>, <code>/data/raw</code></small>
+            <textarea id="set-exclude" class="mono" rows="4" spellcheck="false"></textarea></label>
+          <label class="field switch"><input type="checkbox" id="set-gitignore" role="switch"><span class="label">Skip what <code>.gitignore</code> lists</span>
+            <small>Off by default, because AI folders such as <code>.claude/</code> are often listed there.</small></label>
+          <label class="field" for="set-size"><span class="label">Largest file to read</span>
+            <span class="unit"><input id="set-size" type="number" min="0.01" step="any" placeholder="2"> MB</span></label>
+        </div>
+      </section>
+      <section class="card">
+        <header><h2>Your own patterns</h2><p>Regular expressions for traces that only your project has. They are only reported unless you choose to remove the text.</p></header>
+        <div class="fields">
+          <div id="patterns"></div>
+          <button type="button" id="add-pattern"><svg><use href="#i-plus"/></svg>Add a pattern</button>
+        </div>
+      </section>
+      <section class="card">
+        <header><h2>Severity</h2><p>Decides when <code>llm-scan</code> fails in CI and how results show up in SARIF reports. A name may contain <code>*</code>, for example <code>claude-*</code>.</p></header>
+        <div class="fields">
+          <div id="overrides"></div>
+          <datalist id="rule-ids"></datalist>
+          <button type="button" id="add-override"><svg><use href="#i-plus"/></svg>Change a severity</button>
+        </div>
+      </section>
+      <div id="savebar" class="savebar" hidden>
+        <p id="settings-status" role="status"></p>
+        <button type="button" id="reload">Discard</button>
+        <button class="primary" id="save">Save settings</button>
+      </div>
+    </form>
+    <div class="aside">
+      <section class="card preview">
+        <header><h2 class="mono">.llmscanrc.json</h2></header>
+        <pre id="config-preview" class="mono"></pre>
+      </section>
+      <section class="card">
+        <header><h2>Backups</h2><p>Each clean makes one, in <code>.llmscan-backup</code> inside the project.</p></header>
+        <ul id="backups" class="plain"></ul>
+      </section>
+      <section class="card">
+        <header><h2>Hidden results</h2><p>What you marked as no trace. The list is in <code>.llmscanignore</code>.</p></header>
+        <ul id="accepted" class="plain"></ul>
+      </section>
+    </div>
+  </div>
+</section>
+
+<section id="view-about" class="page" hidden>
+  <header class="pagehead">
+    <h1>About</h1>
+    <p>AI coding tools leave things behind in a project: their own files, comments that credit them, citation marks and links from chat answers. This scanner finds them and can remove them. It looks for marks that say so: code without one cannot be told from code written by hand.</p>
+    <p class="note">Version {{VERSION}}</p>
+  </header>
+
+  <h2>What it finds, and what cleaning does with it</h2>
+  <div class="outcomes">
+    <section>
+      <h3><svg><use href="#i-backup"/></svg>Moved to the backup</h3>
+      <dl>
+        <div><dt>Files and folders of AI tools</dt><dd><code>CLAUDE.md</code> <code>.cursor/</code></dd></div>
+      </dl>
+    </section>
+    <section>
+      <h3><svg><use href="#i-erase"/></svg>Text removed</h3>
+      <dl>
+        <div><dt>Comments that credit an AI, in English and Uzbek</dt><dd><code># Generated by ChatGPT</code> <code># Claude yaratgan</code></dd></div>
+        <div><dt>Commit trailers</dt><dd><code>Co-Authored-By: Claude</code></dd></div>
+        <div><dt>Citation marks from chat answers</dt><dd><code>citeturn0search0</code> <code>【4†source】</code></dd></div>
+        <div><dt>The part of a link that names an AI tool</dt><dd><code>?utm_source=chatgpt.com</code></dd></div>
+        <div><dt>Links to a shared chat, when nothing else is in the comment</dt><dd><code>https://chatgpt.com/share/6712ab</code></dd></div>
+        <div><dt>Invisible Unicode tag characters</dt><dd><code>U+E0020 to U+E007F</code></dd></div>
+      </dl>
+    </section>
+    <section>
+      <h3><svg><use href="#i-cut"/></svg>Cut out if you tick it</h3>
+      <dl>
+        <div><dt>Credits inside a sentence that says other things too. Only the tool's name goes</dt><dd><code>Checked on 2 May by the lead (Claude Code), then merged.</code></dd></div>
+      </dl>
+    </section>
+    <section>
+      <h3><svg><use href="#i-see"/></svg>Only reported</h3>
+      <dl>
+        <div><dt>An AI named as the one who did the work</dt><dd><code>Reviewer: Claude</code> <code>ChatGPT, 2026-01-02</code></dd></div>
+        <div><dt>A comment that mentions an AI tool, when nothing in the program has to do with AI</dt><dd><code># ask Claude about the rounding here</code></dd></div>
+        <div><dt>Paths into an AI tool's session or settings, chat phrases, placeholders for missing code</dt><dd><code>/tmp/claude-1000/</code> <code>/home/ann/.codex/</code> <code>... rest of the code</code></dd></div>
+        <div><dt>Names of tools and models. They prove nothing on their own, so they are marked as low confidence</dt><dd><code>gpt-4o</code> <code>Tested with Ollama</code></dd></div>
+      </dl>
+    </section>
+  </div>
+
+  <h2>What keeps your project safe</h2>
+  <ul class="safety">
+    <li><svg><use href="#i-see"/></svg><p><b>You decide.</b> Scanning only reads. Nothing changes until you confirm a review.</p></li>
+    <li><svg><use href="#i-undo"/></svg><p><b>Everything can be undone.</b> Originals go to <code>.llmscan-backup</code> inside the project before anything is changed. Undo puts them back.</p></li>
+    <li><svg><use href="#i-code"/></svg><p><b>Code keeps working.</b> A Python file is left alone if removing the text would change what the code does. C, Java, JavaScript, HTML, CSS, SQL and similar files are left alone if it would change anything outside of their comments, and JSON files must still be valid.</p></li>
+    <li><svg><use href="#i-sum"/></svg><p><b>Checksums stay right.</b> A file is left alone if its checksum is written down in the folder you scan, for example in <code>SHA256SUMS</code>, because changing it would break that check. You can allow it in the review.</p></li>
+    <li><svg><use href="#i-file"/></svg><p><b>Papers keep their statement.</b> The text of a LaTeX document is only reported. Publishers ask authors to say which AI they used, so that sentence has to stay.</p></li>
+    <li><svg><use href="#i-cut"/></svg><p><b>Patches still apply.</b> They are only reported. Without one of its lines a patch does not apply any more.</p></li>
+    <li><svg><use href="#i-home"/></svg><p><b>Your home folder is never cleaned,</b> because it holds the settings of the AI tools you use.</p></li>
+    <li><svg><use href="#i-git"/></svg><p><b>Git history is not rewritten.</b> Commit messages that already exist stay as they are.</p></li>
+    <li><svg><use href="#i-lock"/></svg><p><b>Nothing leaves this computer.</b> The page can only be opened from here, and nothing is sent anywhere.</p></li>
+  </ul>
+
+  <h2>Keyboard</h2>
+  <dl class="keys">
+    <div><dt><kbd>Ctrl</kbd> <kbd>Enter</kbd></dt><dd>Start the scan</dd></div>
+    <div><dt><kbd>Esc</kbd></dt><dd>Stop the scan, or close what is open</dd></div>
+    <div><dt><kbd>/</kbd></dt><dd>Filter the results</dd></div>
+    <div><dt><kbd>↑</kbd> <kbd>↓</kbd></dt><dd>Go through the results</dd></div>
+    <div><dt><kbd>X</kbd></dt><dd>Tick or untick a result</dd></div>
+  </dl>
+
+  <header class="split">
+    <h2 id="tools-title">Tools and shared files it knows</h2>
+    <div class="search"><svg><use href="#i-search"/></svg><input type="search" id="known-search" placeholder="Find a tool or a file" aria-label="Find a tool or a file"></div>
+  </header>
+  <ul id="known-tools" class="known"></ul>
+</section>
+</main>
+
+<div id="tools-menu" class="menu tools" popover></div>
+<div id="set-tools-menu" class="menu tools" popover></div>
+<div id="export-menu" class="menu" popover>
+  <button type="button" data-format="json">JSON</button>
+  <button type="button" data-format="csv">CSV, for a spreadsheet</button>
+  <button type="button" data-format="html">HTML report</button>
+  <button type="button" data-format="sarif">SARIF, for code scanning</button>
+</div>
+<dialog id="dialog" aria-labelledby="dialog-title"></dialog>
+</body>
+</html>
