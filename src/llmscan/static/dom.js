@@ -42,8 +42,12 @@ export const copyButton = (title, text) => iconButton("copy", title, async (even
 });
 export const plainButton = (text, onclick) => h("button", { type: "button", className: "plain-button", onclick }, text);
 
+/** The key of a shortcut, also when the keyboard is set to another alphabet. */
+export const keyOf = ({ key, code }) => (key > "~" && code.startsWith("Key") ? code.slice(3) : key).toLowerCase();
+
 /** Replace what is in a container, without losing the place of someone who uses the keyboard. */
 export function fill(container, nodes) {
+  if (nodes.length && nodes.length === container.childNodes.length && nodes.every((node, i) => node === container.childNodes[i])) return;
   const key = container.contains(document.activeElement) && document.activeElement.dataset.key;
   container.replaceChildren(...nodes);
   if (key) [...container.querySelectorAll("[data-key]")].find((node) => node.dataset.key === key)?.focus({ preventScroll: true });
@@ -51,10 +55,10 @@ export function fill(container, nodes) {
 
 export const nameOf = (path) => path.replace(/\/$/, "").split("/").pop() || path;
 
-/** A path with its last part standing out. */
-export function pathParts(path) {
+/** A path with its last part standing out, and what a result is about marked in it. */
+export function pathParts(path, parts) {
   const at = path.replace(/\/$/, "").lastIndexOf("/") + 1;
-  return [h("span", {}, path.slice(0, at)), h("b", {}, path.slice(at))];
+  return [h("span", {}, path.slice(0, at)), h("b", {}, marked(path.slice(at), parts))];
 }
 
 /** A text in three pieces: what comes before a part of it, that part, and the rest. */
@@ -63,24 +67,29 @@ export function split(text, [start, end]) {
   return [letters.slice(0, start), letters.slice(start, end), letters.slice(end)].map((piece) => piece.join(""));
 }
 
-/** A text with one part of it marked. */
-export function marked(text, part) {
-  if (!part) return text;
-  const [before, middle, after] = split(text, part);
-  return [before, h("mark", {}, middle), after];
+/** A text with some parts of it marked, given in order. */
+export function marked(text, parts = []) {
+  let rest = text, at = 0;
+  const pieces = parts.map(([start, end]) => {
+    const [before, middle, after] = split(rest, [start - at, end - at]);
+    [rest, at] = [after, end];
+    return [before, h("mark", {}, middle)];
+  });
+  return [pieces, rest];
 }
 
 /* Messages, on whichever page is open */
 
-const notices = () => [...document.querySelectorAll(".notices")].find((node) => node.closest("[hidden]") === null);
+const notices = () => document.querySelector("dialog[open] .notices") ?? [...document.querySelectorAll("main .notices")].find((node) => node.closest("[hidden]") === null);
 
-export function notice(text, { bad = false, list = [], action = null } = {}) {
+export function notice(text, { bad = false, list = [], actions = [] } = {}) {
   const node = h("div", { className: bad ? "notice bad" : "notice" },
     icon(bad ? "alert" : "check"),
     h("div", {}, text, list.length ? h("ul", {}, list.map((item) => h("li", {}, item))) : null),
-    action && h("button", { type: "button", onclick: (event) => { event.target.disabled = true; action.run(); } }, action.label),
+    actions.map(({ label, run }) => h("button", { type: "button", onclick: (event) => { event.target.disabled = true; run(); } }, label)),
     iconButton("close", "Close", () => node.remove()));
   notices().replaceChildren(node);
+  return node;
 }
-export const complain = (error) => notice(error.message, { bad: true });
+export const complain = (error) => { notice(error.message, { bad: true }); };
 export const quiet = () => { for (const node of document.querySelectorAll(".notices")) node.replaceChildren(); };

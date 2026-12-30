@@ -25,10 +25,11 @@ from typing import Iterable, Mapping, Optional, Sequence
 
 from llmscan import config
 from llmscan.engine import BACKUP_DIR, Finding, Options, PathMatcher, ScanResult, is_skipped_dir, text_rules
-from llmscan.matcher import NESTED, Finder, Lines, Match, decode, remove
+from llmscan.matcher import JSON, NESTED, Finder, Lines, Match, decode, remove
 from llmscan.rules import MOVE, STRIP, SUGGEST
 
 MANIFEST = "manifest.json"
+PYTHON = frozenset({".py", ".pyi"})
 
 _CHECKSUM_LIST = re.compile(r"(?:.*[^a-z])?(?:sha-?\d*|md5|b2|check)[_-]?sums?(?:[^a-z].*)?|.*\.(?:sha(?:1|256|512)|md5)", re.I)
 _CHECKSUM = re.compile(rb"(?<![0-9a-fA-F])(?:[0-9a-fA-F]{128}|[0-9a-fA-F]{64}|[0-9a-fA-F]{40}|[0-9a-fA-F]{32})(?![0-9a-fA-F])")
@@ -130,7 +131,7 @@ def check_root(root: Path) -> None:
     home = _home()
     if root == Path(root.anchor) or root == home or root in home.parents:
         raise CleanError(f"{root} is not a project folder. It holds the settings of the AI tools you use, "
-                         "so nothing here will be removed. Choose a project inside it.")
+                         "so nothing here will be changed. Choose a project inside it.")
     inside = PathMatcher().match_folder_above(root.as_posix().lstrip("/") + "/x")
     if inside and inside[0].rsplit("/", 1)[-1].startswith("."):
         raise CleanError(f"{root} belongs to {inside[1].description}. Choose the project folder instead.")
@@ -161,31 +162,56 @@ def recorded_checksums(root: Path, seconds: float = 20.0) -> Checksums:
         if time.monotonic() > until:
             found.complete = False
             break
-        try:
-            with os.scandir(folders.popleft()) as entries:
-                for entry in itertools.islice(entries, _MAX_ENTRIES):
-                    if entry.is_dir(follow_symlinks=False):
-                        if not is_skipped_dir(entry.path):
-                            folders.append(entry.path)
-                    elif (_CHECKSUM_LIST.fullmatch(entry.name) and entry.is_file(follow_symlinks=False)
-                          and entry.stat().st_size <= _MAX_LIST):
-                        rel = Path(entry.path).relative_to(root).as_posix()
-                        for checksum in _CHECKSUM.findall(Path(entry.path).read_bytes()):
-                            found.setdefault(checksum.decode().lower(), rel)
-        except OSError:
-            continue
+        folders += _read_lists(folders.popleft(), root, found)
     return found
 
 
+def recorded_beside(root: Path, rel: str, data: bytes, lists: Optional[dict[Path, Checksums]] = None) -> Optional[str]:
+    """The list with the checksum of a file, in its folder or one above it. When asked for many files, give the same "lists"."""
+    lists = {} if lists is None else lists
+    for folder in (root / rel).parents:
+        if folder not in lists:
+            lists[folder] = Checksums()
+            _read_lists(str(folder), root, lists[folder])
+        where = recorded_in(data, lists[folder])
+        if where or folder == root:
+            return where
+    return None
+
+
+def _read_lists(folder: str, root: Path, found: Checksums) -> list[str]:
+    """Add the checksums that are listed in a folder, and return the folders inside it."""
+    inside = []
+    try:
+        with os.scandir(folder) as entries:
+            for entry in itertools.islice(entries, _MAX_ENTRIES):
+                if entry.is_dir(follow_symlinks=False):
+                    if not is_skipped_dir(entry.path):
+                        inside.append(entry.path)
+                elif (_CHECKSUM_LIST.fullmatch(entry.name) and entry.is_file(follow_symlinks=False)
+                      and entry.stat().st_size <= _MAX_LIST):
+                    rel = Path(entry.path).relative_to(root).as_posix()
+                    for checksum in _CHECKSUM.findall(Path(entry.path).read_bytes()):
+                        found.setdefault(checksum.decode().lower(), rel)
+    except OSError:
+        pass
+    return inside
+
+
+def recorded_in(data: bytes, checksums: Mapping[str, str]) -> Optional[str]:
+    """The list that has the checksum of a file."""
+    kinds = ("sha256", "sha1", "md5", "sha512") if checksums else ()
+    return next(filter(None, (checksums.get(hashlib.new(kind, data).hexdigest()) for kind in kinds)), None)
+
+
 def _check_not_pinned(data: bytes, checksums: Mapping[str, str]) -> None:
-    for kind in ("sha256", "sha1", "md5", "sha512") if checksums else ():
-        where = checksums.get(hashlib.new(kind, data).hexdigest())
-        if where:
-            raise _Pinned(f"its checksum is recorded in {where}")
+    where = recorded_in(data, checksums)
+    if where:
+        raise _Pinned(f"its checksum is recorded in {where}")
 
 
-def _code(source: bytes) -> Optional[str]:
-    """What a Python file does, leaving out docstrings and comments. None when it cannot be parsed."""
+def _code(source: bytes, strings: bool = True) -> Optional[str]:
+    """What a Python file does, leaving out docstrings and comments, and all other strings if asked to. None when it cannot be parsed."""
     try:
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")
@@ -196,6 +222,10 @@ def _code(source: bytes) -> Optional[str]:
         body = getattr(node, "body", None)
         if isinstance(body, list):  # a string on its own does nothing, wherever it stands
             body[:] = [n for n in body if not (isinstance(n, ast.Expr) and isinstance(n.value, ast.Constant) and isinstance(n.value.value, str))]
+        if not strings and isinstance(node, ast.JoinedStr):
+            node.values[:] = [value for value in node.values if not isinstance(value, ast.Constant)]
+        elif not strings and isinstance(node, ast.Constant) and isinstance(node.value, (str, bytes)):
+            node.value = ""
     return ast.dump(tree)
 
 
@@ -208,15 +238,19 @@ _COMMENTS = {suffix: (re.compile(rf"(?P<line>{line})|(?P<block>{block})|{quoted}
 
 
 _END_OF_LINE, _END_OF_LINE_IN_PHP = re.compile("\n"), re.compile(r"\n|\?>")
+_MARKUP = frozenset({".html", ".htm", ".xhtml", ".xml", ".svg"})
 
 
-def _without_comments(source: str, suffix: str) -> str:
-    """What is left of a file without its comments and white space. An unfinished comment takes the rest of the file."""
+def _without_comments(source: str, suffix: str, strings: bool = True) -> str:
+    """What is left of a file without its comments and white space, and without its strings if asked to.
+
+    An unfinished comment takes the rest of the file.
+    """
     (part, border), code, pos = _COMMENTS[suffix], [], 0
     while True:
         m = part.search(source, pos)
         if m is None or not m.lastgroup:
-            code.append(source[pos:m.end() if m else None])
+            code.append(source[pos:(m.end() if strings else m.start()) if m else None])
             if m is None:
                 break
             pos = m.end()
@@ -244,18 +278,38 @@ def _is_json(data: bytes) -> bool:
         return False
 
 
-def _objection(suffix: str, before: bytes, after: bytes, text: str, chosen: Iterable[Match]) -> Optional[str]:
-    """Why an edit must not be made, if it would break the file."""
-    if suffix in (".py", ".pyi"):
+def encode(text: str, encoding: str) -> bytes:
+    try:
+        return text.encode(encoding)
+    except UnicodeEncodeError as e:
+        raise CleanError(f"\u201c{e.object[e.start]}\u201d cannot be saved, because this file is not in UTF-8" if encoding == "latin-1"
+                         else "the text has a character that cannot be saved") from None
+
+
+def _breaks_code(suffix: str, text: str, phrases: Sequence[Match]) -> bool:
+    """Whether the phrases of the user are in more than the texts and comments of a program."""
+    if suffix in _MARKUP:
+        before, after = (re.sub(_QUOTED, "", "".join(re.findall(r"<[^<>]*>", part))) for part in (text, remove(text, phrases, suffix)))
+        return before != after
+    words = [m for m in phrases if " " not in m.rule.words]  # more than one word in code is a text between tags
+    return bool(words) and _without_comments(text, suffix, False) != _without_comments(remove(text, words, suffix), suffix, False)
+
+
+def objection(suffix: str, before: bytes, after: bytes, text: str, chosen: Sequence[Match]) -> Optional[str]:
+    """Why an edit must not be made, if it would break the file. The phrases of the user may also be in the strings of a program."""
+    phrases = [m for m in chosen if m.rule.kind == "phrase"]
+    if suffix in PYTHON:
         code = _code(before)
+        if code is not None and phrases and _code(before, strings=False) == _code(after, strings=False):
+            code = _code(remove(text, phrases, suffix).encode("utf-8", "replace"))
         if code is not None and _code(after) != code:
             return "the text is part of the code"
-    elif suffix in (".json", ".ipynb", ".webmanifest") and _is_json(before) and not _is_json(after):
+    elif suffix in JSON and _is_json(before) and not _is_json(after):
         return "the file would no longer be valid JSON"
     elif suffix in _COMMENTS:
         # Tracking parameters and invisible characters are taken out of strings as well, but credits only out of comments.
-        expected = remove(text, [m for m in chosen if m.rule.kind not in ("credit", "attribution", "trailer")], suffix)
-        if _without_comments(expected, suffix) != _without_comments(decode(after)[0], suffix):
+        expected = remove(text, [m for m in chosen if m.rule.kind not in ("credit", "attribution", "trailer", "statement")], suffix)
+        if _without_comments(expected, suffix) != _without_comments(decode(after)[0], suffix) or phrases and _breaks_code(suffix, text, phrases):
             return "the text is part of the code"
     return None
 
@@ -275,8 +329,8 @@ def _plan_edit(root: Path, rel: str, wanted: list[Finding], finder: Finder, chec
         if match is None or match.text[:200] != finding.match:
             raise CleanError("changed since the scan, scan again")
         chosen.append(match)
-    after = remove(text, chosen, suffix).encode(decode(before)[1])
-    problem = _objection(suffix, before, after, text, chosen)
+    after = encode(remove(text, chosen, suffix), decode(before)[1])
+    problem = objection(suffix, before, after, text, chosen)
     if problem:
         raise CleanError(problem)
     if not os.access(path, os.W_OK):

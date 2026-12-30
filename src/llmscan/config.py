@@ -6,15 +6,16 @@ import fnmatch
 import json
 import os
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Iterable, Optional
 
-from llmscan.rules import CONFIDENCE, MEDIUM, REPORT, RULE_IDS, SEVERITY, STRIP, TOOL_LABELS, TextRule
+from llmscan.rules import CONFIDENCE, MEDIUM, REPORT, RULE_IDS, SEVERITY, STRIP, TOOL_LABELS, Phrase, TextRule, phrase
 
 CONFIG_NAME = ".llmscanrc.json"
 BASELINE_NAME = ".llmscanignore"
 MAX_FILE_SIZE = 2 * 1024 * 1024
+MAX_PHRASE = 400  # characters
 BASELINE_HEADER = "# Findings accepted for this project, one path:rule per line. Globs work in both parts.\n"
 
 
@@ -82,15 +83,43 @@ def _custom_rule(raw: Any, name: str) -> TextRule:
     )
 
 
+def phrases(value: Any) -> list[Phrase]:
+    """The phrases of the user. Each gets a name from its words, for .llmscanignore and the severities."""
+    found: dict[str, Phrase] = {}
+    for i, raw in enumerate(_expect(value, list, "custom_phrases", "a list")):
+        name = f"custom_phrases[{i}]"
+        unknown = sorted(_expect(raw, dict, name, "an object").keys() - {"find", "replace", "match_case"})
+        if unknown:
+            raise ConfigError(f"{name} has an unknown key: {', '.join(unknown)}")
+        words, by = (_expect(raw.get(key, ""), str, f"{name}.{key}", "a string").strip() for key in ("find", "replace"))
+        exact = _expect(raw.get("match_case", False), bool, f"{name}.match_case", "true or false")
+        if not words:
+            raise ConfigError("a phrase needs the words to look for")
+        if re.fullmatch(r"\w", words):
+            raise ConfigError(f"\u201c{words}\u201d is only one letter, and that is in every file")
+        if len(words) > MAX_PHRASE or len(by) > MAX_PHRASE:
+            raise ConfigError(f"a phrase can have at most {MAX_PHRASE} characters")
+        if not by.isprintable():
+            raise ConfigError("the words to put in must be on one line")
+        rule = phrase(words, by, exact, "-".join(["phrase", *re.findall(r"\w+", words.lower())])[:60])
+        for other in found.values():
+            if other.words == rule.words or other.words.lower() == rule.words.lower() and not (exact and other.exact):
+                raise ConfigError(f"\u201c{rule.words}\u201d is in the list of phrases twice")
+        while rule.id in found:
+            rule = replace(rule, id=rule.id + "-")
+        found[rule.id] = rule
+    return list(found.values())
+
+
 def parse(data: Any) -> Config:
     _expect(data, dict, "the file", "a JSON object")
-    known = {"exclude", "llms", "respect_gitignore", "max_file_size", "custom_patterns", "severity_overrides"}
+    known = {"exclude", "llms", "respect_gitignore", "max_file_size", "custom_phrases", "custom_patterns", "severity_overrides"}
     unknown = sorted(data.keys() - known)
     if unknown:
         raise ConfigError(f"unknown key: {', '.join(unknown)}")
 
     patterns = _expect(data.get("custom_patterns", []), list, "custom_patterns", "a list")
-    rules = tuple(_custom_rule(raw, f"custom_patterns[{i}]") for i, raw in enumerate(patterns))
+    rules = (*phrases(data.get("custom_phrases", [])), *(_custom_rule(raw, f"custom_patterns[{i}]") for i, raw in enumerate(patterns)))
     ids = RULE_IDS | {r.id for r in rules}
 
     severity = {}

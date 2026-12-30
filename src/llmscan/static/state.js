@@ -1,15 +1,23 @@
 // What the page knows about the scan, and which part of it is shown.
 
-export const info = { tools: [], rules: [], severities: [] };
-export const label = (tool) => info.tools.find((t) => t.id === tool)?.label ?? tool;
+export const info = { tools: [], rules: [], severities: [], phrases: [] };
+export const label = (tool) => (tool === "custom" ? "Your own phrases" : info.tools.find((t) => t.id === tool)?.label ?? tool);
 export const knownTools = () => info.tools.filter((tool) => tool.id !== "generic"); // that one stands for any of them
 
 export const VIEWS = {
-  clean: { title: "To clean", icon: "erase", actions: ["move", "strip"], note: "Files go to a backup, and the text that credits a tool is removed. Untick what you want to keep." },
+  clean: { title: "To clean", icon: "erase", actions: ["move", "strip"], note: "Files go to a backup. Text that credits a tool is removed, and your own phrases are replaced or removed. Untick what you want to keep." },
   sentences: { title: "Inside sentences", icon: "cut", actions: ["suggest"], note: "These sentences credit a tool and also say other things, so none of them is ticked for you. Cleaning cuts out only the tool's name." },
   reported: { title: "Only reported", icon: "see", actions: ["report"], note: "Cleaning does not touch these, because your program or your text may need them." },
 };
 export const viewOf = (finding) => Object.keys(VIEWS).find((view) => VIEWS[view].actions.includes(finding.action));
+
+/** What cleaning does with a result, in the order in which it is shown. */
+export const FATES = {
+  move: ["file goes to the backup", "files and folders go to the backup"], strip: ["text is removed", "texts are removed"],
+  replace: ["text is replaced", "texts are replaced"],
+  suggest: ["inside a sentence, for you to decide", "inside sentences, for you to decide"], report: ["only reported", "only reported"],
+};
+export const fateOf = (finding) => (finding.action === "strip" && finding.replacement ? "replace" : finding.action);
 
 export const scan = {
   id: null, root: "", running: false, stopping: false, ended: Promise.resolve(), summary: "",
@@ -19,7 +27,16 @@ export const scan = {
 };
 export const cleanable = (index) => scan.findings[index].action !== "report";
 
-export const filter = { view: "clean", picked: false, text: "", tool: null, folder: "", sure: new Set(["high", "medium"]) };
+const NONE = "No extension", FOLDER = "Folders";
+/** The kind of a file by the end of its name, such as ".md". A number there is a version or a date. */
+export const typeOf = (path) => (path.endsWith("/") ? FOLDER : /[^/](\.(?=[\w+-]*[a-z])[\w+-]{1,12})$/i.exec(path)?.[1].toLowerCase() ?? NONE);
+
+export const filter = { view: "clean", picked: false, text: "", tool: null, folder: "", types: new Set(), phrase: null, sure: new Set(["high", "medium"]) };
+
+/** Whether something is left out that the scan has found, apart from what only names a tool. */
+export const filtering = () => Boolean(filter.text || filter.tool || filter.folder || filter.types.size || filter.phrase || !filter.sure.has("high") || !filter.sure.has("medium"));
+
+export const wide = matchMedia("(min-width: 84.01rem)"); // there is room for the open result and the charts beside the list
 
 const searched = new WeakMap();
 /** Which of the filters let a finding through. The view is not one of them: it only decides where to look. */
@@ -28,7 +45,9 @@ export function passes(finding) {
   return {
     text: !filter.text || searched.get(finding).includes(filter.text),
     tool: !filter.tool || finding.llm === filter.tool,
+    phrase: !filter.phrase || finding.id === filter.phrase.id || Boolean(finding.covers?.includes(filter.phrase.id)),
     folder: finding.path.startsWith(filter.folder),
+    type: !filter.types.size || filter.types.has(typeOf(finding.path)),
     sure: filter.sure.has(finding.confidence),
   };
 }

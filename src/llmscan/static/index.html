@@ -16,6 +16,8 @@
 <body>
 <svg class="sprite" aria-hidden="true">
   <symbol id="i-scan" viewBox="0 0 24 24"><path d="M4 8V6a2 2 0 0 1 2-2h2M16 4h2a2 2 0 0 1 2 2v2M20 16v2a2 2 0 0 1-2 2h-2M8 20H6a2 2 0 0 1-2-2v-2M7.5 12h9"/></symbol>
+  <symbol id="i-quote" viewBox="0 0 24 24"><path d="M4.5 7h5.8v5.2c0 2.6-1.4 4.2-4 4.8M13.7 7h5.8v5.2c0 2.6-1.4 4.2-4 4.8"/></symbol>
+  <symbol id="i-arrow" viewBox="0 0 24 24"><path d="M4.5 12h15M14 6.5l5.5 5.5-5.5 5.5"/></symbol>
   <symbol id="i-settings" viewBox="0 0 24 24"><path d="M4 7.5h8.5M17 7.5h3M4 16.5h3M11.5 16.5H20"/><circle cx="14.7" cy="7.5" r="2.3"/><circle cx="9.3" cy="16.5" r="2.3"/></symbol>
   <symbol id="i-about" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.5"/><path d="M12 11.5v4.7M12 7.9v.1"/></symbol>
   <symbol id="i-folder" viewBox="0 0 24 24"><path d="M3.5 7.5a2 2 0 0 1 2-2h3.8l2.2 2.5h7a2 2 0 0 1 2 2v6.5a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2z"/></symbol>
@@ -43,6 +45,8 @@
   <symbol id="i-lock" viewBox="0 0 24 24"><rect x="5" y="11" width="14" height="9" rx="2"/><path d="M8.2 11V8a3.8 3.8 0 0 1 7.6 0v3"/></symbol>
   <symbol id="i-sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3.8"/><path d="M12 3v2M12 19v2M3 12h2M19 12h2M5.6 5.6 7 7M17 17l1.4 1.4M5.6 18.4 7 17M17 7l1.4-1.4"/></symbol>
   <symbol id="i-moon" viewBox="0 0 24 24"><path d="M20 14.5A8.5 8.5 0 0 1 9.5 4a8.5 8.5 0 1 0 10.5 10.5Z"/></symbol>
+  <symbol id="i-edit" viewBox="0 0 24 24"><path d="m4.5 19.5.9-4.1L16 4.8a1.7 1.7 0 0 1 2.4 0l.8.8a1.7 1.7 0 0 1 0 2.4L8.6 18.6zM13.8 7l3.2 3.2"/></symbol>
+  <symbol id="i-swap" viewBox="0 0 24 24"><path d="M4.5 8.5h14M15 5l3.5 3.5L15 12M19.5 15.5h-14M9 12l-3.5 3.5L9 19"/></symbol>
   <symbol id="i-system" viewBox="0 0 24 24"><rect x="3.5" y="5" width="17" height="11.5" rx="2"/><path d="M9 20h6M12 16.5V20"/></symbol>
 </svg>
 
@@ -50,6 +54,7 @@
   <a class="brand" href="#scan"><img src="/icon.svg" alt="" width="28" height="28"><span>LLM Trace Scanner</span></a>
   <nav aria-label="Pages">
     <a href="#scan"><svg><use href="#i-scan"/></svg>Scan</a>
+    <a href="#phrases"><svg><use href="#i-quote"/></svg>Phrases</a>
     <a href="#settings"><svg><use href="#i-settings"/></svg>Settings</a>
     <a href="#about"><svg><use href="#i-about"/></svg>About</a>
   </nav>
@@ -58,7 +63,7 @@
       <h2>Results</h2>
       <div id="views"></div>
     </section>
-    <details id="facets" class="facets" open hidden>
+    <details id="facets" class="facets drawer" open hidden>
       <summary>Filters</summary>
       <section id="tools-facet">
         <h2>Tools</h2>
@@ -67,6 +72,10 @@
       <section id="folders-facet">
         <h2>Folders</h2>
         <div id="by-folder"></div>
+      </section>
+      <section id="types-facet">
+        <h2>File types</h2>
+        <div id="by-type"></div>
       </section>
       <section>
         <h2>Confidence</h2>
@@ -106,8 +115,6 @@
     <button id="go" class="primary"><span>Scan</span><kbd>Ctrl Enter</kbd></button>
     <p id="applied" class="note"></p>
   </form>
-
-  <div class="notices" role="status"></div>
 
   <figure class="specimen">
     <figcaption>
@@ -159,10 +166,12 @@
         <h1 id="list-title"></h1>
         <p id="list-note" class="note"></p>
         <div id="main-facets"></div>
+        <details id="charts" class="drawer"><summary>Charts</summary><div id="charts-here" class="chartbox"></div></details>
       </header>
       <div class="listbar">
         <label class="all" title="Tick all of these, or none"><input type="checkbox" id="all"><span id="chosen"></span></label>
         <div class="search"><svg><use href="#i-search"/></svg><input type="search" id="search" placeholder="Filter" aria-label="Filter by path or text"><kbd>/</kbd></div>
+        <button type="button" id="replace-button" title="Replace words in many files"><svg><use href="#i-swap"/></svg><span>Replace</span></button>
         <button type="button" id="export-button" class="menu-button" popovertarget="export-menu"><svg><use href="#i-export"/></svg><span>Export</span></button>
         <button type="button" id="review" class="primary"></button>
       </div>
@@ -173,8 +182,43 @@
       <p id="low-note" class="more" hidden></p>
       <p id="summary" class="more"></p>
     </div>
-    <aside id="detail" class="detail" aria-label="The result in its file"></aside>
+    <aside id="detail" class="detail" aria-label="The open result, or all of them in numbers and charts"></aside>
   </section>
+  <div class="notices" role="status"></div>
+</section>
+
+<section id="view-phrases" class="page" hidden>
+  <header class="pagehead">
+    <h1>Phrases</h1>
+    <p id="phrases-for"></p>
+    <div class="notices" role="status"></div>
+  </header>
+  <section id="phrases-own" class="card phrases" aria-label="Your phrases" hidden>
+    <form id="phrase-form">
+      <label class="field"><span class="label">Find</span><input name="find" class="mono" placeholder="No human has reviewed it" maxlength="400" autocomplete="off" spellcheck="false"></label>
+      <svg><use href="#i-arrow"/></svg>
+      <label class="field"><span class="label">Replace with</span><input name="replace" class="mono" placeholder="Nothing, only remove it" maxlength="400" autocomplete="off" spellcheck="false"></label>
+      <label class="check"><input type="checkbox" name="match_case">Match case</label>
+      <button class="primary"><svg><use href="#i-plus"/></svg>Add</button>
+    </form>
+    <ul id="phrase-list"></ul>
+    <p id="phrases-none" class="note">You have none yet. Add words the way they stand in your files. Bold print and line breaks between them do not matter, and names in program code are only reported.</p>
+    <div id="look" class="look" hidden>
+      <progress id="look-bar" aria-labelledby="look-state"></progress>
+      <p id="look-state" role="status"></p>
+      <button type="button" id="look-stop">Stop</button>
+    </div>
+  </section>
+
+  <div id="phrases-known" hidden>
+    <header class="split">
+      <h2 id="known-phrases-title"></h2>
+      <div class="search"><svg><use href="#i-search"/></svg><input type="search" id="known-phrase" placeholder="Find a phrase" aria-label="Find a phrase"></div>
+    </header>
+    <p id="known-phrases-note" class="note"></p>
+    <div id="known-phrases" class="outcomes"></div>
+    <p id="known-none" class="note" hidden>None of them has these words. You can add them above.</p>
+  </div>
 </section>
 
 <section id="view-settings" class="page" hidden>
@@ -202,7 +246,7 @@
         </div>
       </section>
       <section class="card">
-        <header><h2>Your own patterns</h2><p>Regular expressions for traces that only your project has. They are only reported unless you choose to remove the text.</p></header>
+        <header><h2>Your own patterns</h2><p>Regular expressions for traces that only your project has. They are only reported unless you choose to remove the text. Plain sentences are easier to add under <a href="#phrases">Phrases</a>.</p></header>
         <div class="fields">
           <div id="patterns"></div>
           <button type="button" id="add-pattern"><svg><use href="#i-plus"/></svg>Add a pattern</button>
@@ -228,7 +272,7 @@
         <pre id="config-preview" class="mono"></pre>
       </section>
       <section class="card">
-        <header><h2>Backups</h2><p>Each clean makes one, in <code>.llmscan-backup</code> inside the project.</p></header>
+        <header><h2>Backups</h2><p>Made before files are cleaned, edited or have words replaced. They are in <code>.llmscan-backup</code> inside the project.</p></header>
         <ul id="backups" class="plain"></ul>
       </section>
       <section class="card">
@@ -258,6 +302,7 @@
       <h3><svg><use href="#i-erase"/></svg>Text removed</h3>
       <dl>
         <div><dt>Comments that credit an AI, in English and Uzbek</dt><dd><code># Generated by ChatGPT</code> <code># Claude yaratgan</code></dd></div>
+        <div><dt>Notes that no human has checked it</dt><dd><code># No human has reviewed it.</code></dd></div>
         <div><dt>Commit trailers</dt><dd><code>Co-Authored-By: Claude</code></dd></div>
         <div><dt>Citation marks from chat answers</dt><dd><code>citeturn0search0</code> <code>【4†source】</code></dd></div>
         <div><dt>The part of a link that names an AI tool</dt><dd><code>?utm_source=chatgpt.com</code></dd></div>
@@ -282,9 +327,25 @@
     </section>
   </div>
 
+  <h2>Other words, and other changes</h2>
+  <div class="outcomes">
+    <section>
+      <h3><svg><use href="#i-quote"/></svg>Your own phrases</h3>
+      <p>Under Phrases, enter words that every scan of the project should find, and what to put in their place. Cleaning replaces them, or removes them if you enter nothing. The page also lists the phrases the scanner knows by itself.</p>
+    </section>
+    <section>
+      <h3><svg><use href="#i-edit"/></svg>Edit one file</h3>
+      <p>Open a result and choose Edit. The traces in the file are marked, and you see what you changed before you save it.</p>
+    </section>
+    <section>
+      <h3><svg><use href="#i-swap"/></svg>Replace in many files</h3>
+      <p>Replace puts other words in the place of the same words in all files with results, once. You see every change first. Files in which it could break something are not ticked.</p>
+    </section>
+  </div>
+
   <h2>What keeps your project safe</h2>
   <ul class="safety">
-    <li><svg><use href="#i-see"/></svg><p><b>You decide.</b> Scanning only reads. Nothing changes until you confirm a review.</p></li>
+    <li><svg><use href="#i-see"/></svg><p><b>You decide.</b> Scanning only reads. Nothing changes until you have seen the changes and confirmed them.</p></li>
     <li><svg><use href="#i-undo"/></svg><p><b>Everything can be undone.</b> Originals go to <code>.llmscan-backup</code> inside the project before anything is changed. Undo puts them back.</p></li>
     <li><svg><use href="#i-code"/></svg><p><b>Code keeps working.</b> A Python file is left alone if removing the text would change what the code does. C, Java, JavaScript, HTML, CSS, SQL and similar files are left alone if it would change anything outside of their comments, and JSON files must still be valid.</p></li>
     <li><svg><use href="#i-sum"/></svg><p><b>Checksums stay right.</b> A file is left alone if its checksum is written down in the folder you scan, for example in <code>SHA256SUMS</code>, because changing it would break that check. You can allow it in the review.</p></li>
@@ -302,6 +363,10 @@
     <div><dt><kbd>/</kbd></dt><dd>Filter the results</dd></div>
     <div><dt><kbd>↑</kbd> <kbd>↓</kbd></dt><dd>Go through the results</dd></div>
     <div><dt><kbd>X</kbd></dt><dd>Tick or untick a result</dd></div>
+    <div><dt><kbd>E</kbd></dt><dd>Edit the file of a result</dd></div>
+    <div><dt><kbd>F8</kbd></dt><dd>While editing, go to the next trace, and with <kbd>Shift</kbd> to the one before</dd></div>
+    <div><dt><kbd>Ctrl</kbd> <kbd>F</kbd></dt><dd>Find and replace in the file</dd></div>
+    <div><dt><kbd>Ctrl</kbd> <kbd>S</kbd></dt><dd>Save the file</dd></div>
   </dl>
 
   <header class="split">
@@ -321,5 +386,73 @@
   <button type="button" data-format="sarif">SARIF, for code scanning</button>
 </div>
 <dialog id="dialog" aria-labelledby="dialog-title"></dialog>
+<dialog id="replace" aria-labelledby="replace-title">
+  <header>
+    <h2 id="replace-title">Replace words in many files</h2>
+    <button type="button" id="replace-close" class="icon" title="Close" aria-label="Close"><svg><use href="#i-close"/></svg></button>
+  </header>
+  <form id="replace-form">
+    <label class="field"><span class="label">Find</span><input id="replace-words" class="mono" autocomplete="off" spellcheck="false"></label>
+    <label class="field"><span class="label">Replace with</span><input id="replace-by" class="mono" placeholder="Nothing, only remove them" autocomplete="off" spellcheck="false"></label>
+    <label class="field"><span class="label">Look in</span><select id="replace-where"></select></label>
+    <label class="check"><input type="checkbox" id="replace-exact" checked>Match case</label>
+    <button class="sr" tabindex="-1">Look for the words</button>
+  </form>
+  <div class="notices" role="status"></div>
+  <div id="replace-files" class="changes"></div>
+  <footer>
+    <p id="replace-note" role="status"></p>
+    <button type="button" id="replace-cancel">Cancel</button>
+    <button type="button" id="replace-go" class="primary">Replace</button>
+  </footer>
+</dialog>
+<dialog id="editor" aria-labelledby="editor-path">
+  <header>
+    <h2 id="editor-path" class="path"></h2>
+    <div id="editor-part" class="segmented" role="radiogroup" aria-label="Show">
+      <label><input type="radio" name="editor-part" value="text">Text</label>
+      <label><input type="radio" name="editor-part" value="changes">Changes</label>
+    </div>
+    <button type="button" id="editor-find" class="icon" title="Find and replace (Ctrl F)" aria-label="Find and replace"><svg><use href="#i-search"/></svg></button>
+    <button type="button" id="editor-close" class="icon" title="Close" aria-label="Close"><svg><use href="#i-close"/></svg></button>
+  </header>
+  <form id="find" hidden>
+    <div class="search"><svg><use href="#i-search"/></svg><input type="search" id="find-what" class="mono" placeholder="Find" aria-label="Find" autocomplete="off" spellcheck="false"></div>
+    <label><input type="checkbox" id="find-exact" checked>Match case</label>
+    <div class="places">
+      <button type="button" id="find-before" class="icon" title="Previous one (Shift Enter)" aria-label="Previous one"><svg><use href="#i-up"/></svg></button>
+      <button type="button" id="find-next" class="icon" title="Next one (Enter)" aria-label="Next one"><svg><use href="#i-down"/></svg></button>
+      <p id="find-count" role="status"></p>
+    </div>
+    <input id="find-with" class="mono" placeholder="Replace with" aria-label="Replace with" autocomplete="off" spellcheck="false">
+    <button type="button" id="find-replace">Replace</button>
+    <button type="button" id="find-all">Replace all</button>
+    <button type="button" id="find-close" class="icon" title="Close" aria-label="Close"><svg><use href="#i-close"/></svg></button>
+  </form>
+  <div class="notices" role="status"></div>
+  <div class="desk">
+    <div id="editor-paper" class="paper">
+      <div id="editor-canvas" class="canvas">
+        <div class="line-numbers" aria-hidden="true"><div id="editor-numbers"></div><div id="editor-here"></div></div>
+        <div class="written">
+          <div id="editor-marks" class="marks" aria-hidden="true"></div>
+          <textarea id="editor-text" wrap="off" spellcheck="false" autocomplete="off" autocapitalize="off" autocorrect="off"></textarea>
+        </div>
+      </div>
+    </div>
+    <div id="editor-changes" class="compare"></div>
+  </div>
+  <footer>
+    <div class="places">
+      <button type="button" id="editor-before" class="icon" title="Previous trace (Shift F8)" aria-label="Previous trace"><svg><use href="#i-up"/></svg></button>
+      <button type="button" id="editor-next" class="icon" title="Next trace (F8)" aria-label="Next trace"><svg><use href="#i-down"/></svg></button>
+      <p id="editor-place" role="status"></p>
+      <button type="button" id="editor-cut" title="Take it out the way cleaning does (Ctrl .)" hidden><svg><use href="#i-erase"/></svg>Remove</button>
+    </div>
+    <button type="button" id="editor-problem" class="problem" title="Go there" hidden></button>
+    <p class="facts"><span id="editor-saved" role="status"></span><span id="editor-position"></span><span id="editor-format"></span></p>
+    <button type="button" id="editor-save" class="primary">Save <kbd>Ctrl S</kbd></button>
+  </footer>
+</dialog>
 </body>
 </html>

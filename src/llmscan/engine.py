@@ -7,7 +7,7 @@ import os
 import re
 import time
 from collections import Counter
-from dataclasses import asdict, dataclass, field
+from dataclasses import dataclass, field, fields
 from pathlib import Path
 from typing import Callable, Iterable, Optional
 
@@ -40,6 +40,8 @@ BINARY = frozenset("""
 """.split())
 
 _MAX_COUNTED = 10_000
+PLACES = 20  # remembered of a finding that is reported once for all places in a file
+MOST = 10_000  # findings of one phrase or pattern of the user, because "the" is in every file
 
 
 class _Cancelled(Exception):
@@ -60,11 +62,15 @@ class Finding:
     column: Optional[int] = None
     match: Optional[str] = None
     highlight: Optional[tuple[int, int]] = None  # the part of match that cleaning is about, or None for all of it
+    replacement: str = ""  # what cleaning puts in the place of the text, for a phrase of the user
     count: int = 1  # occurrences in the file, or files in the folder
     first_file: Optional[str] = None
+    places: list[tuple[int, int, str]] = field(default_factory=list)  # line, column and text of the first ones, for the page
+    covers: tuple[str, ...] = ()  # the user's phrases that are in it
+    yours: str = ""  # words of the user that are in it, which is why cleaning leaves it alone
 
     def to_dict(self) -> dict:
-        return asdict(self)
+        return {f.name: getattr(self, f.name) for f in fields(self) if f.name not in ("places", "covers", "yours")}
 
 
 @dataclass
@@ -78,6 +84,8 @@ class ScanResult:
     skipped_dirs: Counter = field(default_factory=Counter)  # by name, such as node_modules
     failed: list[str] = field(default_factory=list)  # files that a rule could not deal with
     below: int = 0  # findings left out because they are less certain than asked for
+    too_many: list[str] = field(default_factory=list)  # descriptions of the user's rules that are in more places than are listed
+    read: set[str] = field(default_factory=set)  # when only files with certain text are looked at: which ones that were
     elapsed: float = 0.0
     stopped: bool = False
 
@@ -88,7 +96,7 @@ class ScanResult:
     def to_dict(self) -> dict:
         return {
             "root": self.root, "files_scanned": self.files_scanned, "dirs_scanned": self.dirs_scanned,
-            "suppressed": self.suppressed, "below": self.below, "skipped": dict(self.skipped),
+            "suppressed": self.suppressed, "below": self.below, "too_many": self.too_many, "skipped": dict(self.skipped),
             "skipped_dirs": dict(self.skipped_dirs), "failed": self.failed[:20], "elapsed": round(self.elapsed, 2), "stopped": self.stopped,
             "summary": self.summary, "findings": [f.to_dict() for f in self.findings],
         }
@@ -113,16 +121,17 @@ def _inside(root: Path, pattern: str) -> str:
 
 
 def options_for(root: Path, *, tools: Iterable[str] = (), exclude: Iterable[str] = (), gitignore: bool = False,
-                use_config: bool = True, use_baseline: bool = True, min_confidence: str = LOW) -> Options:
+                use_config: bool = True, use_baseline: bool = True, min_confidence: str = LOW, phrases: Iterable[dict] = ()) -> Options:
     """Combine what the user asked for now with the project's settings file."""
     cfg = config.load(root) if use_config else config.Config()
+    added = config.phrases(list(phrases))
     chosen = config.check_tools(tools)
     return Options(
         tools=chosen or cfg.llms,
         exclude=tuple(_inside(root, pattern) for pattern in (*cfg.exclude, *exclude)),
         gitignore=gitignore or cfg.respect_gitignore,
         max_file_size=cfg.max_file_size,
-        custom_rules=cfg.custom_rules,
+        custom_rules=(*added, *(rule for rule in cfg.custom_rules if rule.id not in {own.id for own in added})),
         severity=cfg.severity,
         baseline=config.Baseline.load(root) if use_baseline else config.Baseline(),
         min_confidence=min_confidence,
@@ -191,7 +200,7 @@ def is_binary(data: bytes) -> bool:
 class _Scan:
     """One run. All folders are listed before the first file is read, so that the progress is known."""
 
-    def __init__(self, root: Path, options: Options, on_progress, cancelled):
+    def __init__(self, root: Path, options: Options, on_progress, cancelled, only_with=None):
         self.root = root
         self.options = options
         self.on_progress = on_progress
@@ -206,6 +215,8 @@ class _Scan:
 
         self.paths = PathMatcher(options.tools)
         self.finder = Finder(text_rules(options))
+        self.wanted = Finder(only_with) if only_with is not None else None
+        self.own = Counter({rule.id: 0 for rule in options.custom_rules})  # findings of the user's rules
         self.filenames = [r for r in FILENAME_RULES if options.tools is None or r.tool in options.tools]
         self.exclude = gitignore.Ignore(gitignore.parse(options.exclude))
         self.severity = [(re.compile(fnmatch.translate(k)), v) for k, v in options.severity.items()]
@@ -398,20 +409,37 @@ class _Scan:
             self.result.skipped["from this scanner"] += 1
             return
         self.result.files_scanned += 1
-        text, matches = self.finder.find(data, os.path.splitext(rel)[1].lower())
+        suffix = os.path.splitext(rel)[1].lower()
+        if self.wanted:
+            if not self.wanted.find(data, suffix)[1]:
+                return
+            self.result.read.add(rel)
+        text, matches = self.finder.find(data, suffix)
         if not matches:
             return
         lines = Lines(text)
-        reported: dict[tuple[str, str], Finding] = {}
+        reported: dict[tuple[str, str, str], Finding] = {}
         for m in matches:
-            kind = m.rule.id, m.confidence
-            if m.action == REPORT and kind in reported:
-                reported[kind].count += 1
-                continue
+            kind = m.rule.id, m.confidence, m.yours
+            before = reported.get(kind) if m.action == REPORT else None
+            if before:
+                before.count += 1
+                if before.count > PLACES:
+                    continue
             line, column = lines.locate(m.start)
+            place = line + 1, column + 1, text[m.start:min(m.end, m.start + 200)].split("\n", 1)[0].rstrip("\r")
+            if before:
+                before.places.append(place)
+                continue
+            if m.rule.id in self.own:
+                self.own[m.rule.id] += 1
+                if self.own[m.rule.id] > MOST:
+                    if m.rule.description not in self.result.too_many:
+                        self.result.too_many.append(m.rule.description)
+                    continue
             finding = Finding(rel, m.rule.tool, m.rule.id, m.rule.description,
                               "info" if m.action == REPORT else "warn", "content", m.confidence, m.action,
-                              line + 1, column + 1, m.text[:200], m.highlight)
+                              line + 1, column + 1, m.text[:200], m.highlight, m.by, places=[place], covers=m.covers, yours=m.yours)
             if m.action == REPORT:
                 reported[kind] = finding
             self.add(finding)
@@ -419,9 +447,12 @@ class _Scan:
 
 def scan(root: Path, options: Options, *, on_progress: Optional[Callable[[dict], None]] = None,
          cancelled: Optional[Callable[[], bool]] = None, files: Optional[Iterable[str]] = None,
-         read: Optional[Callable[[str], bytes]] = None) -> ScanResult:
-    """Scan a folder, or only the listed files in it. A cancelled scan returns what it found so far."""
-    return _Scan(Path(root).resolve(), options, on_progress, cancelled).run(files, read)
+         read: Optional[Callable[[str], bytes]] = None, only_with: Optional[Iterable[TextRule]] = None) -> ScanResult:
+    """Scan a folder, or only the listed files in it. A cancelled scan returns what it found so far.
+
+    With "only_with", nothing is looked for in files that have no match for these rules, which takes much less time.
+    """
+    return _Scan(Path(root).resolve(), options, on_progress, cancelled, only_with).run(files, read)
 
 
 def tool_name(tool: str) -> str:

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import codecs
+import json
 import re
 from bisect import bisect_right
 from collections import defaultdict
@@ -10,15 +11,17 @@ from dataclasses import dataclass, replace
 from functools import cached_property, lru_cache, wraps
 from typing import Any, Callable, Iterable, Optional
 
-from llmscan import credits
+from llmscan import credits, uzbek
 from llmscan.credits import EMOJI
-from llmscan.rules import ASSISTANTS, LOW, MEDIUM, REPORT, STRIP, SUGGEST, TextRule, is_unmistakable
+from llmscan.rules import ASSISTANTS, LOW, MEDIUM, REPORT, STRIP, SUGGEST, Phrase, TextRule, is_unmistakable, more_of_a_name
 
 # LaTeX is not here on purpose: a paper has to say which AI helped to write it, so its text is only reported.
 PROSE = frozenset({".md", ".markdown", ".mdx", ".txt", ".rst", ".adoc", ".org"})
+_TABLES = (".csv", ".tsv")
 _DATA = frozenset({".diff", ".patch", ".log", ".out", ".csv", ".tsv", ".json", ".jsonl"})  # what looks like a comment here is not one
 _PYTHON = (".py", ".pyi", ".pyw")
-_LATEX = (".tex", ".ltx", ".sty", ".cls", ".bib")
+JSON = frozenset({".json", ".ipynb", ".webmanifest"})
+LATEX = (".tex", ".ltx", ".sty", ".cls", ".bib")
 # Files where only a # starts a comment, so that "/*" is a path, and files with the comments of C, where "#define" is code.
 # In all other files every marker counts.
 _HASH = frozenset(
@@ -27,7 +30,9 @@ _HASH = frozenset(
 _SLASHES = frozenset(
     ".c .h .cc .cpp .cxx .hpp .hh .hxx .ino .mm .cs .java .js .jsx .mjs .cjs .ts .tsx .mts .cts .go .rs .swift .kt .kts .scala .dart "
     ".groovy .gradle .proto .css .scss .less".split())
-_PATCHES = (".diff", ".patch")  # without one of its lines a patch does not apply any more
+_CODE = _SLASHES | frozenset({".php", ".phtml", ".vue", ".svelte", ".lua", ".sql", ".bat", ".cmd"}) | (_HASH - frozenset(
+    ".yml .yaml .toml .po .desktop .service .feature .pod".split()))
+PATCHES = (".diff", ".patch")  # without one of its lines a patch does not apply any more
 _MAX_LINE = 2000  # longer lines of code are data or minified
 _NEAR = 400  # of such a line, only this much on both sides of a hint is looked at
 _SHOWN = 160  # characters of a line that the user gets to see
@@ -67,6 +72,7 @@ _WAITS = re.compile(_UNFINISHED.pattern + r"|(?:[:(]|\b(?:is|are|was|were|be|bee
 _NO_SPACE_BEFORE = re.compile(r"$|[.,;:!?)\]}]|</|[\"'`*_~\u201d\u2019\u00bb]+(?![\w/*])")
 _UNDER_A_HEADER = re.compile(r"[\s|:]*-[\s|:-]*")  # |---|---|
 _ITEM = re.compile(r"\s*(?:[-+\u2022]|\d{1,3}[.)])\s")
+_ALERT = re.compile(r">\s*\[!\w+\]")  # > [!NOTE]
 _FULL_WIDTH = 40  # a shorter line was not broken because it was full
 # How the second half of a sentence starts, unlike a comment of its own such as "now fetch the length".
 _SECOND_HALF = re.compile(
@@ -75,6 +81,24 @@ _SECOND_HALF = re.compile(
     r"workflows?|steps?|instances?|chats?|assistant|cli|bilan|va|uchun|keyin)\b")
 _SENTENCE_BREAK = re.compile(r"[.!?;]\s+")
 _SENTENCE_END = re.compile(r"[.!?](?=[\s\"'`*)_\]}<\u201d\u2019\u00bb]|$)|\s*(?:\*+/\}?|--+>|\"\"\"|'''|\*\)|-?#\}|-\}|#>|=#|--\}\}|\}\}|\]=*\]|[%?]>)|\s*$")
+_FULL_STOP = re.compile(r"[.!?](?=\s|$)")
+_ENTITY = re.compile(r"&#?\w+;$")  # &nbsp;
+_LABEL = re.compile(r"(?:[\w'-]+\s+){0,2}[\w'-]+\s*:\s+")
+# What joins a part of a sentence to what is in front of it, and what can come after it when the rest is still a sentence without it.
+_AND = rf"(?:and|but|so|yet|though|although|also|still|{uzbek.words('va', 'hamda', 'lekin', 'ammo', 'biroq')})\s+"
+_JOINED = re.compile(rf"(?:(?:\s*[,;:\u2013\u2014\u00b7\u2022]|\s+--?)\s+(?:{_AND})*|\s+(?:{_AND})+)$", re.I)
+# In data and code a colon is a part of what the file says: "author: NAME". A line can be used there instead: 2026 | made by NAME
+_JOINED_IN_DATA = re.compile(rf"(?:(?:\s*[,;\u2013\u2014\u00b7\u2022]|\s+(?:--?|\|))\s+(?:{_AND})*|\s+(?:{_AND})+)$", re.I)
+_VERB = re.compile(r",(?=\s+(?:is|are|was|were|has|have|had|can|will|does|do|did|must|should|may)\b)")  # "The page, made by us, is long"
+_CELL_START = re.compile(r"(?:(?:^|[|\t])\s*|,)[\"'*_`]*$")
+_CELL_END = re.compile(r"[.!]?[\"'*_`]*(?:\s*(?:[|\t]|$)|,)")
+_PART_ENDS = re.compile(rf"\s*[,;)\]|](?=[\s.,;:!?)|]|$)|\s*</?[a-z]|{_SENTENCE_END.pattern}")
+_THAT = re.compile(r"\bis\s+(?:[\w-]+\s+){1,4}(?P<that>(?:that|which)\s+)$", re.I)  # "This is a draft that no human has reviewed"
+_PUNCTUATION = re.compile(r"\s*[,;:\u2013\u2014\u00b7\u2022]\s+")
+_CLOSING = re.compile(r"[.,;:!?)\]}]+")
+_START_OF_ITALIC = re.compile(r"(?<!\w)_+(?=[^\W_])")
+_INNER_MARK = re.compile(r"\*+|`+|(?<!\w)_+|_+(?!\w)|\[|\]\([^()\s]*\)")
+_END_OF_LINK = re.compile(r"\]\([^()\s]*\)")
 
 _CHROME = re.compile(
     rf"(?:[\s#*;%>=~|_\-+!@:.,\u2013\u2014\u2022{EMOJI}]|\{{?/\*|\*/\}}?|/{{2,}}(?!/)|<!--|\(\*|\*\)|\"\"\"|'''|<%?#|\{{\{{!|\{{[#-]|\}}\}}|[#-]\}}|"
@@ -95,6 +119,9 @@ class Match:
     confidence: str
     text: str
     highlight: Optional[tuple[int, int]] = None  # the part of the text that cleaning is about, or None for all of it
+    by: str = ""  # what cleaning puts in its place
+    covers: tuple[str, ...] = ()  # the user's phrases that are gone as well when it is
+    yours: str = ""  # words that the user puts in the place of others and that are in it, so that cleaning leaves it alone
 
 
 # A quote without a second one is an apostrophe.
@@ -127,14 +154,14 @@ def _remembered(size: int) -> Callable[[Callable[..., Any]], Callable[..., Any]]
 def _blocks(suffix: str) -> tuple[tuple["re.Pattern[str]", "re.Pattern[str]"], ...]:
     """How comments with an end start and end in such a file."""
     return tuple((re.compile(start, re.M), re.compile(end, re.M)) for start, end, suffixes in _BLOCKS
-                 if suffix not in _LATEX and (suffix in suffixes or not suffixes and (suffix not in _HASH or start != _SLASH_STAR)))
+                 if suffix not in LATEX and (suffix in suffixes or not suffixes and (suffix not in _HASH or start != _SLASH_STAR)))
 
 
 @lru_cache(maxsize=None)
 def _markers(suffix: str) -> tuple["re.Pattern[str]", "re.Pattern[str]"]:
     """What starts a comment at the beginning of a line and after code."""
     own = [_OWN_MARKER[suffix] + "+"] if suffix in _OWN_MARKER else []
-    if suffix in _LATEX:
+    if suffix in LATEX:
         return re.compile(rf"\s*{own[0]}"), re.compile(rf"(?<=\s){own[0]}")
     starts = [start for start, _, suffixes in _BLOCKS if suffix in suffixes and not start.startswith("^")]
     first, later = own + ["<!--+"] + starts, [rf"(?<=\s){marker}" for marker in own] + ["<!--+"] + starts
@@ -159,12 +186,22 @@ def comment_at(line: str, column: int, suffix: str = "") -> Optional[tuple[int, 
     m = whole_line.match(line)
     if m and m.end() <= column:
         found = len(line) - len(line.lstrip()), m.end()
-    markers = [m.span() for m in after_code.finditer(line, found[1] if found else 0, column)]
-    strings = _Strings(line) if markers else None
-    for marker in markers:
-        if not strings.around(marker[0]):
-            found = marker
+    first = found[1] if found else 0
+    for marker in reversed(_later_markers(line, first, suffix)):
+        if marker[1] < column:
+            return marker
+        if marker[0] < column:  # the marker is only there in part
+            strings = _Strings(line)
+            return next((m.span() for m in reversed(list(after_code.finditer(line, first, column))) if not strings.around(m.start())), found)
     return found
+
+
+@lru_cache(maxsize=64)
+def _later_markers(line: str, first: int, suffix: str) -> list[tuple[int, int]]:
+    """The markers in a line that start a comment after code. A line can have many matches, so they are only looked for once."""
+    markers = [m.span() for m in _markers(suffix)[1].finditer(line, first)]
+    strings = _Strings(line) if markers else None
+    return [marker for marker in markers if not strings.around(marker[0])]
 
 
 class _Strings:
@@ -200,6 +237,11 @@ def _still_open(line: str, pos: int, suffix: str, inside: bool) -> bool:
 @_remembered(64)
 def _ends_of(text: str, what: "re.Pattern[str]") -> list[int]:
     return [m.end() for m in what.finditer(text)]
+
+
+@_remembered(64)
+def _spans(text: str, what: "re.Pattern[str]", start: int, end: int) -> list[tuple[int, int]]:
+    return [m.span() for m in what.finditer(text, start, end)]
 
 
 def _last(text: str, what: "re.Pattern[str]", pos: int) -> int:
@@ -263,6 +305,11 @@ def _line_bounds(text: str, pos: int) -> tuple[int, int]:
     return start, end
 
 
+def _longest(suffix: str) -> int:
+    """How long a line can be that is read as text and comments. In a document, a whole paragraph can be one line."""
+    return _MAX_LINE * (10 if suffix in PROSE else 1)
+
+
 def _near(text: str, pos: int, longest: int = _MAX_LINE) -> tuple[int, int, bool]:
     """The bounds of the line, and whether that is all of it. Of a very long line it is only the part around the position."""
     start, end = _line_bounds(text, pos)
@@ -294,10 +341,11 @@ class _Line:
     notebook: bool
     preceding: str = ""  # the line above in the same comment or paragraph
     following: str = ""  # the line below
+    joins: tuple[tuple[int, int], ...] = ()  # when it is put together from several lines, where the later ones start: here and in the file
 
     @classmethod
     def at(cls, text: str, pos: int, suffix: str) -> "_Line":
-        start, end, whole = _near(text, pos, _MAX_LINE * (10 if suffix in PROSE else 1))  # a paragraph can be one long line
+        start, end, whole = _near(text, pos, _longest(suffix))
         if not whole:
             return cls(text[start:end], start, None, False, suffix == ".ipynb")
         cell = _NOTEBOOK_LINE.fullmatch(text, start, end) if suffix == ".ipynb" else None
@@ -324,6 +372,35 @@ class _Line:
         return cls(line, start, mark, prose, False,
                    neighbour(*_line_bounds(text, start - 1)) if start else "",
                    neighbour(*_line_bounds(text, after)) if after < len(text) else "")
+
+    @classmethod
+    def over(cls, text: str, start: int, end: int, suffix: str) -> Optional["_Line"]:
+        """The line of a match. When it goes over several lines of a comment or a paragraph, they are put together into one."""
+        line = last = cls.at(text, start, suffix)
+        at = text.find("\n", start, end) + 1
+        whole, joins = line.text.rstrip(), []
+        while at:
+            first, stop = _line_bounds(text, at)
+            column = _content(text[first:stop], suffix)
+            last = cls.at(text, first + column, suffix)
+            sign = last.text[slice(*last.mark)].strip() if last.mark else ""
+            in_comment = line.mark is not None and line.text[slice(*line.mark)].strip() not in _QUOTES
+            if not (line.prose and last.prose) or in_comment != (last.mark is not None) or (suffix in PROSE and sign[:1] not in ("", ">")):
+                return None  # a comment and code, or two items of a list
+            joins.append((len(whole) + 1, first + column))
+            whole = f"{whole} {text[first + column:stop].rstrip()}"
+            at = text.find("\n", at, end) + 1
+        return replace(line, text=whole, following=last.following, joins=tuple(joins)) if joins else line
+
+    def place(self, pos: int) -> int:
+        """Where something in this text is in the file."""
+        at, offset = next((join for join in reversed(self.joins) if join[0] <= pos), (0, self.offset))
+        return offset + pos - at
+
+    def find(self, place: int) -> int:
+        """Where something in the file is in this text."""
+        at, offset = next((join for join in reversed(self.joins) if join[1] <= place), (0, self.offset))
+        return at + place - offset
 
     @cached_property
     def plain(self) -> str:
@@ -353,6 +430,13 @@ class _Line:
             return False
         return _UNFINISHED.search(self.text) is not None or (
             len(self.text) >= _FULL_WIDTH and _SECOND_HALF.match(self.following) is not None)
+
+
+def _content(line: str, suffix: str) -> int:
+    """Where the text of a line starts, after the sign of its comment."""
+    mark = comment_at(line, len(line), suffix)
+    at = mark[1] if mark and not line[:mark[0]].strip() else 0
+    return at + len(line[at:]) - len(line[at:].lstrip())
 
 
 def _opening_mark(text: str, floor: int, at: int) -> tuple[int, str, str]:
@@ -419,15 +503,23 @@ def _with_marks(text: str, start: int, end: int, floor: int) -> tuple[int, int]:
     return start, end
 
 
-def _whole_sentence(rule: TextRule, line: _Line, start: int, end: int, confidence: str, name: Optional[int] = None) -> Optional[Match]:
-    """A match if the sentence does nothing but credit a tool, given where its "generated by ..." and the tool's name are."""
+def _whole_sentence(rule: TextRule, line: _Line, start: int, end: int, confidence: str, name: Optional[int] = None,
+                    only: bool = False) -> Optional[Match]:
+    """A match if the sentence does nothing but credit a tool, given where its "generated by ..." and the tool's name are.
+
+    With "only", no other words may be in it, not even those that say nothing worth keeping.
+    """
     text, plain, mark = line.text, line.plain, line.mark
     if not line.prose:
         return None
     first = _sentence_start(line, start)
     opened = _OPENING.match(text, first, start).end()
     stop = _SENTENCE_END.search(text, end)
-    if not credits.leads(plain, opened, start) or not credits.is_trivial(plain[end:stop.start()]):
+    if only:
+        label = _LABEL.fullmatch(plain, opened, start) and credits.leads(plain, opened, start)  # "Author: NAME", but not "Step 2: NAME"
+        if opened < start and not label or _DECORATION.match(plain, end).end() < stop.start():
+            return None
+    elif not credits.leads(plain, opened, start) or not credits.is_trivial(plain[end:stop.start()]):
         return None
     if _is_chrome(text[mark[1] if mark else 0:first]) and line.goes_on_from_above(first, first == name):
         return None
@@ -438,7 +530,11 @@ def _whole_sentence(rule: TextRule, line: _Line, start: int, end: int, confidenc
     start, end = _with_marks(text, opened, end, mark[1] if mark else 0)
     if start > first or text.endswith("!", 0, start) and text.startswith("[", start):
         return None  # a bracket that is closed elsewhere, or a picture
-    while end < len(text) and text[end] == " " and text[end + 1:end + 2].isalnum():
+    before = text[mark[1] if mark else 0:start].rstrip()
+    if before[-1:] == ";" and before[:-1].strip() and not _ENTITY.search(before):  # the full stop closes what is in front of the semicolon
+        start = (mark[1] if mark else 0) + len(before) - 1
+        end = stop.start() if finished and stop.group() == "." and end == stop.end() else end
+    while end < len(text) and text[end] == " " and text[end + 1:end + 2].isalnum() and text[start] != ";":
         end += 1
     if "|" in text[start:end] and (text[start:end].rstrip("| \t").count("|") > 1 or not _is_chrome(text[:start] + text[end:])
                                    or _UNDER_A_HEADER.fullmatch(line.following)):
@@ -446,7 +542,7 @@ def _whole_sentence(rule: TextRule, line: _Line, start: int, end: int, confidenc
     shown = line.shown(start, end)
     if line.notebook and mark and _is_chrome(text[mark[0]:start]) and _is_chrome(text[end:]):
         start, end = len(text[:mark[0]].rstrip()), len(text)  # an empty comment in a cell cannot be dropped later
-    return Match(rule, line.offset + start, line.offset + end, STRIP, confidence, *shown)
+    return Match(rule, line.place(start), line.place(end), STRIP, confidence, *shown)
 
 
 def _sentence_start(line: _Line, pos: int) -> int:
@@ -491,7 +587,7 @@ def _credit(rule: TextRule, text: str, m: "re.Match[str]", suffix: str) -> Optio
         if whole:
             return whole
         around = credits.in_brackets(plain, phrase) if not line.notebook else None
-        if around and suffix in _LATEX and not line.prose:
+        if around and suffix in LATEX and not line.prose:
             return match(phrase.start, phrase.end, REPORT, MEDIUM)
         if around and line.prose:
             alone = _is_chrome(line.text[line.mark[1] if line.mark else 0:around[0]]) and _is_chrome(line.text[around[1]:])
@@ -525,6 +621,143 @@ def _credit(rule: TextRule, text: str, m: "re.Match[str]", suffix: str) -> Optio
     if credit.cut and line.prose and not line.notebook:
         return match(*credit.cut, SUGGEST, confidence)
     return match(credit.start, end, REPORT, confidence)
+
+
+def _part(line: _Line, start: int, end: int, suffix: str) -> Optional[tuple[int, int]]:
+    """Some words with what joins them to a sentence, when the rest is still a sentence without them: "[, and nobody knows why]."."""
+    text, (floor, ceiling) = line.text, _bounds(line, start)
+    if suffix in _TABLES and floor == 0:
+        return None  # a comma ends a cell here
+    if text[start - 1:start] == "(" and text[end:end + 1] == ")" and start - 1 > floor:
+        start, end = start - 1, end + 1
+        return floor + len(text[floor:start].rstrip()), end
+    joined = (_JOINED if line.prose else _JOINED_IN_DATA).search(text, max(floor, start - 40), start)
+    if not joined or not _PART_ENDS.match(text, end, ceiling) or _is_chrome(text[floor:joined.start()]):
+        return None
+    return joined.start(), end + (joined.group().strip() == "," and _VERB.match(text, end, ceiling) is not None)
+
+
+def _bounds(line: _Line, pos: int) -> tuple[int, int]:
+    """The part of a line in which a sentence can be: a comment, or a string in the code."""
+    if line.prose:
+        return line.mark[1] if line.mark else 0, len(line.text)
+    strings = _Strings(line.text)
+    start, end = strings.spans[bisect_right(strings.starts, pos) - 1] if strings.around(pos) else (-1, len(line.text) + 1)
+    return start + 1, end - 1
+
+
+def _statement(rule: TextRule, text: str, m: "re.Match[str]", suffix: str) -> Optional[Match]:
+    """A sentence such as "No human has reviewed it", which can also be a part of a longer one."""
+    line = _Line.over(text, *m.span(), suffix)
+    if line is None:
+        return None
+    start, end = line.find(m.start()), line.find(m.end())
+    that = _THAT.search(line.plain, 0, start)
+    for first in (start, that.start("that")) if that else (start,):
+        whole = _whole_sentence(rule, line, first, end, rule.confidence, start)
+        if whole:
+            return whole
+    part = _part(line, start, end, suffix)
+    if part and line.prose and not line.notebook:
+        action = STRIP if line.text[part[0]] == ";" else SUGGEST
+        return Match(rule, line.place(part[0]), line.place(part[1]), action, rule.confidence, *line.shown(*part))
+    floor, ceiling = _bounds(line, start)
+    first = _OPENING.match(line.text, max(_sentence_start(line, start), floor), start).end()
+    if (part or credits.leads(line.plain, first, start) or _CELL_START.search(line.text, 0, start) and _CELL_END.match(line.text, end)
+            or credits.has_subject(line.plain, first, start) and _PART_ENDS.match(line.text, end, ceiling)):
+        return Match(rule, line.place(start), line.place(end), REPORT, MEDIUM, *line.shown(start, end))
+    return None  # what a program does with things that no human has reviewed
+
+
+def _balanced(text: str, start: int, end: int) -> Optional[tuple[int, int]]:
+    """A match with the other half of the marks in it: "**Written by** NAME", "by [NAME](https://...)". None if that is not next to it."""
+    waiting: list[str] = []
+    for mark in _INNER_MARK.findall(text, start, end):
+        if mark[0] == "]" and "[" not in waiting:
+            if text[start - 1:start] != "[":
+                return None
+            start -= 1
+        elif mark[0] == "]" or mark in waiting:
+            waiting.remove("[" if mark[0] == "]" else mark)
+        else:
+            waiting.append(mark)
+    for mark in reversed(waiting):
+        closing = _END_OF_LINK.match(text, end) if mark == "[" else None
+        if closing or (mark != "[" and text.startswith(mark, end)):
+            end = closing.end() if closing else end + len(mark)
+        elif mark != "[" and start and text.endswith(mark, 0, start):
+            start -= len(mark)
+        else:
+            return None
+    return start, end
+
+
+def _in_the_same_case(by: str, typed: str, found: str) -> str:
+    """The words to put in, with capital letters where the found ones have them and the phrase as it was typed has not."""
+    new, old, there, at = by.split(" "), typed.split(), [], 0
+    for word in old:
+        place = found.lower().find(word.lower(), at)
+        at = max(place, at)
+        there.append(found[at:at + len(word)] if place >= 0 else word)
+
+    def like(word: str, was: str, now: str) -> str:
+        if now == was or not word:
+            return word
+        if now.isupper() and sum(map(str.isalpha, now)) > 1:
+            return word.upper()
+        if now[0].isupper() != was[0].isupper() and (now[0].isupper() or word[1:].islower()):
+            return (word[0].upper() if now[0].isupper() else word[0].lower()) + word[1:]
+        return word
+
+    if len(there) > 1 and all(now.isupper() for now in there) and there != old:
+        return by.upper()
+    if len(new) == len(old) and (len(new) == 1 or any(a.lower() == b.lower() for a, b in zip(new, old))):  # word for word
+        return " ".join(map(like, new, old, there))
+    return " ".join([like(new[0], old[0], there[0]), *new[1:]])
+
+
+def _in_code(line: _Line, pos: int, suffix: str) -> bool:
+    """Whether something is a name or a number that a program works with, and not in a comment or a string."""
+    if line.notebook:
+        return line.mark is None
+    return suffix in _CODE and not line.prose and not _Strings(line.text).around(pos)
+
+
+def _phrase(rule: Phrase, text: str, m: "re.Match[str]", suffix: str) -> Optional[Match]:
+    """Words that the user has entered, which make way for others, or are taken out with all that only served them."""
+    if text.startswith("_", m.end()) and not _START_OF_ITALIC.search(text, _line_bounds(text, m.start())[0], m.start() + 1):
+        return None  # the start of a name such as "data_"
+    if suffix in _TABLES and "\t" in m.group():
+        return None  # the end of one cell and the start of the next
+    span = m.span() if set(rule.words) & set("*`_[") else _balanced(text, *m.span())
+    line = _Line.over(text, *span, suffix) if span else None
+    if line is None:
+        return None
+    start, end = line.find(span[0]), line.find(span[1])
+    if _in_code(line, start, suffix) and (" " not in rule.words or suffix in _PYTHON):  # two words can be text between tags
+        return Match(rule, *span, REPORT, rule.confidence, *line.shown(start, end))
+    action = SUGGEST if suffix in LATEX and line.mark is None else STRIP  # publishers want to know which AI has helped
+
+    def match(first: int, last: int, by: str = "") -> Match:
+        return Match(rule, line.place(first), line.place(last), action, rule.confidence, *line.shown(first, last), by=by)
+
+    if rule.by:
+        by = _in_the_same_case(rule.by, rule.words, line.text[start:end])
+        if suffix in JSON:
+            by = json.dumps(by, ensure_ascii=False)[1:-1]
+        return match(start, end, by) if by != line.text[start:end] else None
+    whole = _whole_sentence(rule, line, start, end, rule.confidence, only=True)
+    if whole:
+        return replace(whole, action=action)
+    part = _part(line, start, end, suffix)
+    if part:
+        return match(*part)
+    floor, ceiling = _bounds(line, start)
+    first = max(_sentence_start(line, start), floor)
+    if first < start:
+        return match(start, end)
+    stop = _FULL_STOP.match(line.text, end, ceiling) or _PUNCTUATION.match(line.text, end, ceiling)
+    return match(start, stop.end() if stop else end)
 
 
 def _mention(rule: TextRule, text: str, m: "re.Match[str]") -> Match:
@@ -571,6 +804,10 @@ def _match(rule: TextRule, text: str, m: "re.Match[str]", suffix: str) -> Option
         return _trailer(rule, text, m, suffix)
     if rule.kind == "url-parameter":
         return _url_parameter(rule, text, m)
+    if rule.kind == "statement":
+        return _statement(rule, text, m, suffix)
+    if isinstance(rule, Phrase):
+        return _phrase(rule, text, m, suffix)
     return _span(rule, m)
 
 
@@ -578,18 +815,36 @@ _ORDER = (REPORT, SUGGEST, STRIP)
 
 
 def _without_overlaps(matches: Iterable[Match]) -> list[Match]:
-    """In order of appearance. Where matches overlap, the one stays that cleaning acts on, that names the tool, that is longer."""
+    """In order of appearance. Where matches overlap, the one stays that cleaning acts on, that names the tool, that is longer.
+
+    A phrase of the user comes before all others, unless it is only to be removed and goes together with more around it.
+    """
     def weight(match: Match) -> tuple[int, bool, bool, int]:
-        return (_ORDER.index(match.action), match.rule.id != "ai-generated-banner", match.rule.kind == "trailer",
+        return (_ORDER.index(match.action), match.rule.id not in ("ai-generated-banner", "no-human-review"), match.rule.kind == "trailer",
                 match.end - match.start)
+
+    def goes_with(match: Match, other: Match) -> bool:
+        return not match.by and other.action == STRIP and other.start <= match.start and match.end <= other.end and (
+            other.end - other.start > match.end - match.start)
 
     kept: list[Match] = []
     for match in sorted(matches, key=lambda m: (m.start, -_ORDER.index(m.action), -m.end)):
-        if kept and match.start < kept[-1].end:
-            if weight(match) > weight(kept[-1]):
-                kept[-1] = match
-        else:
+        before = kept[-1] if kept and match.start < kept[-1].end else None
+        if before is None:
             kept.append(match)
+            continue
+        own, own_before = match.rule.kind == "phrase", before.rule.kind == "phrase"
+        if own and own_before and not match.by and not before.by and match.end > before.end:  # "NAME, NAME": both take the comma along
+            kept.append(replace(match, start=before.end))
+            continue
+        if own != own_before:
+            better = own if not goes_with(*((match, before) if own else (before, match))) else own_before
+        else:
+            better = weight(match) > weight(before)
+        winner, loser = (match, before) if better else (before, match)
+        if loser.rule.kind == "phrase" and winner.rule.kind != "phrase":
+            winner = replace(winner, covers=(*winner.covers, loser.rule.id))
+        kept[-1] = replace(winner, covers=(*winner.covers, *loser.covers)) if loser.covers else winner
     return kept
 
 
@@ -631,6 +886,18 @@ def _merged(windows: Iterable[tuple[int, int]]) -> list[tuple[int, int]]:
     return merged
 
 
+def _wider(text: str, start: int, end: int, lines: int) -> tuple[int, int]:
+    """A line with some of those around it."""
+    for _ in range(lines):
+        if start and text[start - 1] == "\n":
+            start = max(_line_bounds(text, start - 1)[0], start - _NEAR)
+        after = end + 1 + text.startswith("\r", end)
+        if text.startswith(("\n", "\r\n"), end) and after < len(text):
+            end = min(_line_bounds(text, after)[1], after + _NEAR)
+    return start, end
+
+
+_FEW = 20  # hints that are looked for one by one
 _WORDS = bytes(b | 0x20 if 65 <= b & 0xDF <= 90 else 0x20 for b in range(256))  # letters in lower case, spaces for the rest
 
 
@@ -640,6 +907,9 @@ class Finder:
     def __init__(self, rules: Iterable[TextRule]):
         self.everywhere: list[TextRule] = []
         self.by_hint: dict[str, list[TextRule]] = defaultdict(list)
+        rules = list(rules)
+        # Phrases that have other words put in their place. The longest words come first, because they say most about a place.
+        self.goals = sorted((rule for rule in rules if isinstance(rule, Phrase) and rule.by), key=lambda rule: -len(rule.by))
         for rule in rules:
             for hint in rule.hints:
                 self.by_hint[hint].append(rule)
@@ -658,8 +928,10 @@ class Finder:
                 group.append((hint, encoded))
 
     def _hints_in(self, data: bytes) -> list[str]:
-        vocabulary = b" ".join(set(data.translate(_WORDS).split()))
         lowered = data.lower()
+        if len(self.by_hint) < _FEW:
+            return list(dict.fromkeys(hint for hints in (*self.by_word.values(), *self.by_start.values()) for hint, form in hints if form in lowered))
+        vocabulary = b" ".join(set(data.translate(_WORDS).split()))
         likely = [hint for word, hints in self.by_word.items() if word in vocabulary for hint in hints]
         likely += [hint for start, hints in self.by_start.items() if start in lowered for hint in hints]
         return list(dict.fromkeys(hint for hint, encoded in likely if encoded in lowered))
@@ -684,15 +956,32 @@ class Finder:
                 on.add((start, end))
                 at = lowered.find(hint, max(after, at + 1))
             for rule in self.by_hint[hint]:
-                lines.setdefault(id(rule), (rule, set()))[1].update(on)
+                lines.setdefault(id(rule), (rule, set()))[1].update(on if rule.lines == 1 else (_wider(text, *line, rule.lines - 1) for line in on))
 
         found = [_match(rule, text, m, suffix) for rule, windows in lines.values() for start, end in _merged(windows)
                  for m in rule.regex.finditer(text, start, end)
                  if m.end() < end or text[end:end + 1] in ("", "\r", "\n")]  # not cut off in the middle of a line
         found += [_match(rule, text, m, suffix) for rule in self.everywhere for m in rule.regex.finditer(text)
                   if m.start() < m.end()]
-        matches = _about_the_work(text, _without_overlaps(m for m in found if m), suffix)
-        return text, [replace(m, action=REPORT) for m in matches] if suffix in _PATCHES else matches
+        if self.goals:
+            found = [m and self._with_goals(text, m) for m in found]
+        matches = _about_the_work(text, _without_overlaps(filter(None, found)), suffix)
+        return text, [replace(m, action=REPORT, by="") for m in matches] if suffix in PATCHES else matches
+
+    def _with_goals(self, text: str, match: Match) -> Optional[Match]:
+        """Leave alone what has words in it that the user puts in the place of others, because they are meant to be there."""
+        start, end, whole = _near(text, match.start)
+        if not whole:  # the same part of the line for matches that are close to each other
+            start, end = start - start % _NEAR, end + _NEAR - end % _NEAR
+        for rule in self.goals:
+            if match.rule.kind == "phrase" and match.rule is not rule:
+                continue
+            for first, last in _spans(text, rule.goal, start, max(end, match.end)):
+                if match.rule is rule and first <= match.start and match.end <= last:
+                    return None  # "NAME" in "NAME Code", which has been put in already
+                if match.rule is not rule and match.action != REPORT and first < match.end and match.start < last and not more_of_a_name(text, last):
+                    return replace(match, action=REPORT, yours=rule.by)
+        return match
 
 
 class Lines:
@@ -718,11 +1007,15 @@ def _cut(line: str, start: int, end: int, suffix: str, inside: bool, jsx: bool) 
     None when nothing is left at all. A line that starts "inside" belongs to a comment from the lines above.
     """
     left, right = line[:start], line[end:]
+    if suffix in _TABLES:
+        return left + right or None  # white space can be what stands between two cells
     if not left.strip() or (left[-1:].isspace() and right[:1].isspace()):
         right = right.lstrip()
     elif left[-1:].isspace() and _NO_SPACE_BEFORE.match(right):
         left = left.rstrip()
     out = left + right
+    if len(line) > _longest(suffix):
+        return out  # data, and it can have thousands of matches
 
     mark = comment_at(line, start, suffix)
     first = mark[0] if mark else len(line) - len(line.lstrip())
@@ -757,12 +1050,13 @@ def _cut(line: str, start: int, end: int, suffix: str, inside: bool, jsx: bool) 
     return out.rstrip() if line == line.rstrip() else out
 
 
-def _edit_line(raw: str, spans: list[tuple[int, int]], suffix: str, inside: bool = False, jsx: bool = False) -> Optional[str]:
-    """The line without the spans, or None when nothing worth keeping is left."""
+def _edit_line(raw: str, spans: list[tuple[int, int, str]], suffix: str, inside: bool = False, jsx: bool = False) -> Optional[str]:
+    """The line with other words in place of the spans, or without them. None when nothing worth keeping is left."""
     eol = "\r" if raw.endswith("\r") else ""
     line: Optional[str] = raw[:len(raw) - len(eol)]
-    for start, end in sorted(spans, reverse=True):
-        line = _cut(line, start, min(end, len(line)), suffix, inside, jsx)
+    for start, end, by in sorted(spans, reverse=True):
+        end = min(end, len(line))
+        line = line[:start] + by + line[end:] if by else _cut(line, start, end, suffix, inside, jsx)
         if line is None:
             return None
     return line + eol
@@ -814,6 +1108,9 @@ def _close_gap(lines: list[str], gone: set[int], number: int, marker: str, insid
             return
 
     above, below = step(number, -1), step(number, 1)
+    if _ALERT.fullmatch(content(above)) and not content(below).startswith(">"):
+        gone.add(above)
+        above = step(above, -1)
     opener, closer = content(above), content(below)
     if (opener in openers and closer in closers) or (not marker and opener in _QUOTES and opener == closer):
         gone.update((above, below))
@@ -831,17 +1128,42 @@ def _close_gap(lines: list[str], gone: set[int], number: int, marker: str, insid
         gone.discard(last)  # not a line, but the newline at the end of the text
 
 
+def _joined(matches: Iterable[Match]) -> list[tuple[int, int, str]]:
+    """The places to edit and what to put there. Matches that follow each other directly are one place."""
+    places: list[tuple[int, int, str]] = []
+    for m in sorted(matches, key=lambda m: m.start):
+        start, before = places.pop()[::2] if places and places[-1][1] == m.start else (m.start, "")
+        places.append((start, m.end, before + m.by))
+    return places
+
+
+def _with_full_stop(text: str, start: int, line_end: int, end: int, by: str) -> tuple[str, int]:
+    """Move the full stop after a place that goes over several lines up to its first line, so that no line starts with one."""
+    closing = _CLOSING.match(text, end)
+    if not closing or not by and not text[text.rfind("\n", 0, start) + 1:start].strip():
+        return text, end
+    return text[:line_end] + closing.group() + text[line_end:end] + text[closing.end():], closing.end()
+
+
 def remove(text: str, matches: Iterable[Match], suffix: str = "") -> str:
-    """The text without the matches, and without comments and blank lines that only served them."""
+    """The text without the matches, and without comments and blank lines that only served them. Some have other words put in their place."""
+    chosen = []
+    for start, end, by in _joined(matches):
+        line_end = text.find("\n", start, end)
+        if line_end >= 0:
+            line_end -= text.endswith("\r", 0, line_end)
+            text, end = _with_full_stop(text, start, line_end, end, by)
+        chosen.append((start, end, line_end, by))
     lines = text.split("\n")
     index = Lines(text)
-    spans: dict[int, list[tuple[int, int]]] = defaultdict(list)
-    for m in matches:
-        (first, start), (final, stop) = index.locate(m.start), index.locate(m.end)
+    spans: dict[int, list[tuple[int, int, str]]] = defaultdict(list)
+    for start, end, line_end, by in chosen:
+        (first, at), (final, stop) = index.locate(start), index.locate(end)
         for number in range(first, final + 1):
-            span = (start if number == first else 0, stop if number == final else len(lines[number]))
-            if span[0] < span[1] or first < number < final:
-                spans[number].append(span)
+            left = at if number == first else _content(lines[number], suffix)
+            right = stop if number == final else at + line_end - start if number == first else len(lines[number])
+            if left < right or first < number < final:
+                spans[number].append((left, right, by if number == first else ""))
 
     def is_jsx(number: int) -> bool:
         """Whether a line stands between tags, so that {/* ... */} is a comment and not a function without a body."""

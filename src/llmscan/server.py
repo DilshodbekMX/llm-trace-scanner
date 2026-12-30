@@ -17,18 +17,19 @@ import shutil
 import subprocess
 import sys
 import threading
+import time
 import traceback
 import webbrowser
 from collections import OrderedDict
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from itertools import groupby
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Callable, Iterable, Optional
 
-from llmscan import __version__, cleaner, config, engine, report
+from llmscan import __version__, cleaner, config, editing, engine, examples, report
 from llmscan.matcher import decode
-from llmscan.rules import FILENAME_RULES, MOVE, PATH_RULES, RULE_IDS, SEVERITY, STRIP, SUGGEST, TEXT_RULES, TOOLS
+from llmscan.rules import FILENAME_RULES, MOVE, PATH_RULES, RULE_IDS, SEVERITY, STRIP, SUGGEST, TEXT_RULES, TOOLS, Phrase, TextRule, phrase
 
 PORT = 8577
 STATIC = Path(__file__).parent / "static"
@@ -43,11 +44,12 @@ HEADERS = {
     "X-Content-Type-Options": "nosniff",
     "Cache-Control": "no-store",
 }
-MAX_BODY = 4 * 1024 * 1024
+MAX_BODY = 16 * 1024 * 1024  # a text that is edited comes in one piece
 KEEP_SCANS = 4
 DIFF_LINES = 300
+SHOWN_FILES = 100  # when words are replaced in more files, the page asks for the changes of the others when it needs them
 AROUND = 6  # lines before and after a finding
-FIRST_LINES = 40  # of a file that is a trace as a whole
+FIRST_LINES = 40  # of a file that is a trace as a whole, or that is named after a tool
 LONG_LINE = 400  # characters; of longer lines the page gets what surrounds the part that matters
 
 
@@ -55,14 +57,125 @@ class BadRequest(ValueError):
     pass
 
 
+def _told(finding: engine.Finding) -> dict:
+    """A finding for the page."""
+    own = {"covers": finding.covers, "yours": finding.yours}
+    return {**finding.to_dict(), **{key: value for key, value in own.items() if value}}
+
+
 @dataclass
 class Scan:
     root: Path
     options: engine.Options
-    stop: threading.Event = field(default_factory=threading.Event)
+    stop: threading.Event = field(default_factory=threading.Event)  # for the scan, and later for a look
     findings: list[engine.Finding] = field(default_factory=list)  # what the page has been told so far
     result: Optional[engine.ScanResult] = None  # set when the scan is over
     recorded: Optional[cleaner.Checksums] = None
+    gone: set[int] = field(default_factory=set)  # numbers of findings that were edited away
+    known: tuple[TextRule, ...] = ()  # the user's phrases and patterns that have been looked for in all files
+    looking: threading.Lock = field(default_factory=threading.Lock)
+    renewed: set[str] = field(default_factory=set)  # files that were looked at again since the last look began
+    turn: int = 0  # how often the results have changed, because the page has to follow in the same order
+
+    def options_now(self) -> engine.Options:
+        """The options of the scan, with what the user has hidden since."""
+        return replace(self.options, baseline=config.Baseline.load(self.root))
+
+    def again(self, paths: list[str]) -> dict:
+        """Look at some files again after a change. What is found in one takes the numbers of its earlier results."""
+        self.renewed.update(paths)
+        old: dict[str, list[int]] = {rel: [] for rel in paths}
+        for index, finding in enumerate(self.findings):
+            if finding.path in old:
+                old[finding.path].append(index)
+        there = [rel for rel in old if os.path.lexists(cleaner.locate(self.root, rel))]
+        new: dict[str, list[engine.Finding]] = {rel: [self.findings[i] for i in old[rel]] for rel in there if rel.endswith("/")}
+        for finding in engine.scan(self.root, self.options_now(), files=[rel for rel in there if not rel.endswith("/")]).findings:
+            new.setdefault(finding.path, []).append(finding)
+        found, gone = [], []
+        for rel, numbers in old.items():
+            now = new.get(rel, [])
+            numbers += range(len(self.findings), len(self.findings) + len(now) - len(numbers))  # new ones, if there are more than before
+            for index, finding in zip(numbers, now):
+                self.findings[index:index + 1] = [finding]  # at the end, this adds it
+                found.append({"index": index, "finding": _told(finding)})
+            gone += numbers[len(now):]
+        self.gone = self.gone.difference(*old.values()).union(gone)
+        return {"found": found, "gone": gone, "turn": self._put_in_order({**{rel: [] for rel in old}, **new})}
+
+    def _put_in_order(self, new: dict[str, list[engine.Finding]]) -> int:
+        """Replace the results for these files in what is exported. Returns the number of this change."""
+        self.result.findings = sorted([f for f in self.result.findings if f.path not in new] + [f for now in new.values() for f in now],
+                                      key=lambda f: (f.path, f.line or 0, f.column or 0))
+        self.turn += 1
+        return self.turn
+
+    def look(self, cfg: config.Config, tell: Callable[..., None], changing: threading.Lock) -> None:
+        """Look for the phrases and patterns that the user has added since the scan, and forget those that are gone.
+
+        The files with results come first. They have most of the places, while looking in all the others can take minutes.
+        """
+        rules = cfg.custom_rules
+        new, old = [rule for rule in rules if rule not in self.known], [rule for rule in self.known if rule not in rules]
+        put_in = {rule.by for rule in (*new, *old) if isinstance(rule, Phrase) and rule.by}
+        ids, own = {rule.id for rule in (*new, *old)}, {rule.id for rule in rules}
+        self.options = replace(self.options, custom_rules=rules, severity=cfg.severity)
+        self.renewed.clear()
+        options, seen, places = self.options_now(), set(), 0
+
+        def run(files: Optional[list[str]] = None) -> engine.ScanResult:
+            def progress(data: dict) -> None:
+                nonlocal places
+                places += sum(f.path not in seen and not own.isdisjoint((f.id, *f.covers)) for f in data["found"])
+                tell("progress", with_results=files is not None, places=places,
+                     **{key: data[key] for key in ("path", "share", "files_done", "files_listed", "elapsed")})
+
+            if not new:
+                return engine.ScanResult(str(self.root))
+            # Also for what they put in, because cleaning has to leave that alone from now on.
+            return engine.scan(self.root, options, on_progress=progress, cancelled=self.stop.is_set, files=files, only_with=[*new, *map(phrase, put_in)])
+
+        def take(paths: set[str], findings: Iterable[engine.Finding]) -> dict:
+            now: dict[str, list[engine.Finding]] = {rel: [] for rel in sorted(paths.difference(self.renewed))}
+            for finding in findings:
+                if finding.path in now:
+                    now[finding.path].append(finding)
+            return self._take(now)
+
+        there = [f for i, f in enumerate(self.findings) if i not in self.gone and not f.path.endswith("/")]
+        first = run(sorted({f.path for f in there}))
+        others = {f.path for f in there if ids.intersection((f.id, *f.covers)) or f.yours in put_in} - first.read
+        in_others = engine.scan(self.root, options, files=sorted(others)).findings
+        with changing:
+            part = take(first.read | others, (*first.findings, *in_others))
+        tell("part", **part)
+        seen = first.read
+
+        rest = first if first.stopped else run()
+        too_many = list(dict.fromkeys(first.too_many + rest.too_many))
+        with changing:
+            self.known = tuple(rule for rule in rules if rule in self.known) if rest.stopped else rules
+            still = {rule.description for rule in rules if rule not in new}
+            self.result.too_many = [what for what in self.result.too_many if what in still] + too_many
+            part = take(rest.read - seen, rest.findings)
+        tell("done", stopped=rest.stopped, files=rest.files_scanned, too_many=too_many, **part)
+
+    def _take(self, new: dict[str, list[engine.Finding]]) -> dict:
+        """Put the results for some files in the place of the earlier ones. A number never gets another meaning,
+        because the page may be about to clean what it stands for."""
+        def key(finding: engine.Finding) -> tuple:
+            return finding.path, finding.id, finding.line, finding.column, finding.match, finding.action, finding.replacement
+
+        old = {key(f): i for i, f in enumerate(self.findings) if f.path in new and i not in self.gone}
+        found = []
+        for finding in (f for findings in new.values() for f in findings):
+            index = old.pop(key(finding), len(self.findings))
+            same = index < len(self.findings) and _told(self.findings[index]) == _told(finding)
+            self.findings[index:index + 1] = [finding]  # at the end, this adds it
+            if not same:
+                found.append({"index": index, "finding": _told(finding)})
+        self.gone.update(old.values())
+        return {"found": found, "gone": sorted(old.values()), "turn": self._put_in_order(new)}
 
     def checksums(self, ignore: bool) -> cleaner.Checksums:
         """The checksums that cleaning must not break, looked up once per scan."""
@@ -99,6 +212,12 @@ def _folder(body: dict) -> Path:
     return path.resolve()
 
 
+def _phrases(root: Path) -> list[dict]:
+    """The phrases of the user, with the names that their results have."""
+    return [{"id": rule.id, "find": rule.words, "replace": rule.by, "match_case": rule.exact}
+            for rule in config.load(root).custom_rules if isinstance(rule, Phrase)]
+
+
 def suggest_folders(typed: str) -> list[str]:
     """Folders that could complete what was typed, written the way it was typed."""
     head, _, start = typed.rpartition("/")
@@ -126,16 +245,18 @@ def _dialog(start: str) -> Optional[list[str]]:
     return None
 
 
-def _excerpt(line: str, part: Optional[tuple[int, int]] = None) -> dict:
-    """A line for the page, shortened when it is long, and which part of it to point out."""
+def _excerpt(line: str, part: Optional[tuple[int, int]] = None, *also: tuple[int, int]) -> dict:
+    """A line for the page, shortened when it is long, and which parts of it to point out."""
     start, end = part or (0, 0)
     left, right = 0, len(line)
     if len(line) > LONG_LINE:
         left = max(start - LONG_LINE // 3, 0)
         right = min(max(end + LONG_LINE // 3, left + LONG_LINE), left + 4 * LONG_LINE, len(line))
     shift = (left > 0) - left
-    return {"text": "\u2026" * (left > 0) + line[left:right] + "\u2026" * (right < len(line)),
-            "part": part and (start + shift, min(end, right) + shift)}
+    row = {"text": "\u2026" * (left > 0) + line[left:right] + "\u2026" * (right < len(line)),
+           "part": part and (start + shift, min(end, right) + shift)}
+    others = [(a + shift, min(b, right) + shift) for a, b in also if a < right]
+    return {**row, "also": others} if others else row
 
 
 def _slide(text: str, start: int, end: int) -> int:
@@ -183,11 +304,60 @@ def _diff(edit: cleaner.Edit, context: int = 2) -> list[dict]:
     return [{**row, **_excerpt(row["text"], row.get("part"))} for row in rows]
 
 
+def _edit(edit: cleaner.Edit, lines: int = DIFF_LINES) -> dict:
+    """An edit for the page. Without lines, it says that there are more to ask for."""
+    diff = _diff(edit) if lines else []
+    return {"path": edit.path, "count": edit.count, "diff": diff[:lines], "more": max(len(diff) - lines, 0) if lines else None}
+
+
+def _named(finding: engine.Finding, text: str) -> list[tuple[int, int]]:
+    """Where a text has the word for which the name of a file was reported."""
+    return [m.span() for m in re.finditer(rf"(?<![a-z]){re.escape(finding.llm)}(?![a-z])", text, re.I)]
+
+
+def _parts(finding: engine.Finding, lines: list[str]) -> dict[int, list[tuple[int, int]]]:
+    """Which parts of which lines a finding is about."""
+    if finding.category == "filename":
+        return {number: parts for number, line in enumerate(lines, 1) if (parts := _named(finding, line))}
+    found: dict[int, list[tuple[int, int]]] = {}
+    for number, column, trace in finding.places:
+        at = lines[number - 1].find(trace, column - 1) if number <= len(lines) else -1
+        if trace and at >= 0:
+            found.setdefault(number, []).append((at, at + len(trace)))
+    return found
+
+
+def _marks(scan: Scan, rel: str, text: str) -> dict:
+    """The places to mark in the text of a file while it is edited."""
+    named = next((finding for finding in scan.findings if finding.path == rel and finding.category == "filename"), None)
+    return editing.marks(rel, text, scan.options_now(), _named(named, text) if named else ())
+
+
+def _pointed_out(finding: engine.Finding, lines: list[str], parts: dict[int, list[tuple[int, int]]]) -> dict:
+    """The lines around a finding or the first ones of its file, those around its other places, and how many more there are."""
+    places = sorted(parts)[:engine.PLACES]
+    focus = finding.line or (places[0] if places and places[0] > 2 * AROUND else None)
+    shown = set(range(focus - AROUND, focus + AROUND + 1) if focus else range(1, FIRST_LINES + 1))
+    shown.update(number + near for number in places for near in range(-2, 3))
+    shown.update([number + 1 for number in shown if number + 2 in shown])  # leaving out a single line saves nothing
+    rows: list[dict] = []
+    for number in sorted(shown.intersection(range(1, len(lines) + 1))):
+        if rows and rows[-1]["line"] != number - 1:
+            rows.append({"kind": "@", "line": None, **_excerpt("")})
+        rows.append({"kind": " ", "line": number, **_excerpt(lines[number - 1], *parts.get(number, ()))})
+    more = finding.count - len(finding.places) if finding.places else sum(len(parts[number]) for number in parts if number not in shown)
+    return {"lines": rows, "more": more}
+
+
 def _context(scan: Scan, finding: engine.Finding) -> dict:
     """What surrounds a finding: the lines around a text, the start of a file or the files in a folder.
 
-    For a text that can be removed, the lines show what cleaning only this one would change.
+    For a text that can be removed, the lines show what cleaning only this one would change. When a finding is about a
+    name, "name" has the parts of that name to point out.
     """
+    base = finding.path.rstrip("/").rsplit("/", 1)[-1]
+    word = _named(finding, base) if finding.category == "filename" else []
+    name: dict[str, Any] = {} if finding.category == "content" else {"name": word or [(0, len(base))]}
     path = cleaner.locate(scan.root, finding.path)
     if path.is_dir():
         inside = []
@@ -196,32 +366,25 @@ def _context(scan: Scan, finding: engine.Finding) -> dict:
             inside += [report.printable(os.path.relpath(os.path.join(base, f), path)) for f in sorted(files)]
             if len(inside) > 200:
                 break
-        return {"files": inside[:200], "more": len(inside) > 200}
+        return {"files": inside[:200], "more": len(inside) > 200, **name}
     with open(path, "rb") as f:
         data = f.read(scan.options.max_file_size)
     if engine.is_binary(data):
-        return {"lines": [], "refused": None}
+        return {"lines": [], "refused": None, "binary": True, **name}
     refused = None
     if finding.action in (STRIP, SUGGEST):
         try:
             plan = cleaner.plan(scan.root, [finding], scan.options, checksums={})
             if plan.edits:
-                return {"lines": _diff(plan.edits[0], AROUND), "refused": None}
+                return {"lines": _diff(plan.edits[0], AROUND), "refused": None, "locked": editing.locked(path)}
             refused = plan.kept[0][1]
         except cleaner.CleanError as e:
             refused = str(e)
-    lines = decode(data)[0].split("\n")
-    focus = finding.line
-    first = max(focus - AROUND - 1, 0) if focus else 0
-    shown = []
-    for number, line in enumerate(lines[first:first + (2 * AROUND + 1 if focus else FIRST_LINES)], first + 1):
-        part = None
-        if number == focus:
-            trace = finding.match[slice(*finding.highlight or (None,))]
-            at = line.find(trace, finding.column - 1)
-            part = (at, at + len(trace)) if at >= 0 else None
-        shown.append({"kind": " ", "line": number, **_excerpt(line.rstrip("\r"), part)})
-    return {"lines": shown, "refused": refused}
+    lines = [line.rstrip("\r") for line in decode(data)[0].split("\n")]
+    parts = _parts(finding, lines)
+    if finding.category == "filename":
+        name["only_name"] = not parts and len(data) < scan.options.max_file_size
+    return {**_pointed_out(finding, lines, parts), "refused": refused, "locked": editing.locked(path), **name}
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -310,13 +473,47 @@ class Handler(BaseHTTPRequestHandler):
         chosen = _get(body, "selected", list)
         if not all(type(i) is int and 0 <= i < len(findings) for i in chosen):
             raise BadRequest("selected must be a list of result numbers")
+        if not scan.gone.isdisjoint(chosen):
+            raise BadRequest("some of these results have changed in the meantime, close this and look at them again")
         return scan, [findings[i] for i in sorted(set(chosen))]
+
+    def _files(self, body: dict) -> tuple[Scan, list[str]]:
+        """Files that have or had a result, because no others can be changed."""
+        scan, paths = self._scan_of(body), _strings(body, "paths")
+        if not {finding.path for finding in scan.findings}.issuperset(paths):
+            raise BadRequest("there is no result in this file")
+        return scan, paths
+
+    def _file(self, body: dict) -> tuple[Scan, str]:
+        scan, [rel] = self._files({**body, "paths": [_get(body, "path", str)]})
+        return scan, rel
+
+    def _stream(self, work: Callable[[Callable[..., None]], None]) -> None:
+        """Answer with one JSON object per line while the work goes on. It gets a function to send them."""
+        self.send_response(200)
+        for name, value in HEADERS.items():
+            self.send_header(name, value)
+        self.send_header("Content-Type", "application/x-ndjson")
+        self.end_headers()
+
+        def send(kind: str, **data: Any) -> None:
+            self.wfile.write(json.dumps({"type": kind, **data}).encode() + b"\n")
+            self.wfile.flush()
+
+        try:
+            work(send)
+        except (BrokenPipeError, ConnectionError):
+            pass  # the page was closed
+        except Exception as e:
+            traceback.print_exc()
+            send("error", message=f"this failed: {e}")
 
     def api_info(self, body: dict) -> None:
         self._json({
             "tools": [{"id": t.id, "label": t.label, "paths": [r.pattern for r in PATH_RULES if r.tool == t.id and r.action == MOVE],
                        "text": sum(r.tool == t.id for r in (*TEXT_RULES, *FILENAME_RULES))} for t in TOOLS],
             "rules": sorted(RULE_IDS), "severities": SEVERITY, "skipped": sorted(engine.SKIP_DIRS),
+            "phrases": [group._asdict() for group in examples.GROUPS],
             "browse": _dialog("") is not None,
         })
 
@@ -335,32 +532,42 @@ class Handler(BaseHTTPRequestHandler):
         root = _folder(body)
         scan = Scan(root, engine.options_for(root, tools=_strings(body, "tools"), exclude=_strings(body, "exclude")))
         self.server.remember(_get(body, "id", str), scan)
-        self.send_response(200)
-        for name, value in HEADERS.items():
-            self.send_header(name, value)
-        self.send_header("Content-Type", "application/x-ndjson")
-        self.end_headers()
 
-        def send(kind: str, data: dict) -> None:
-            try:
-                self.wfile.write(json.dumps({"type": kind, **data}).encode() + b"\n")
-                self.wfile.flush()
-            except OSError:
-                scan.stop.set()  # the page was closed
+        def work(send: Callable[..., None]) -> None:
+            tell = self._teller(send, scan)
 
-        def progress(data: dict) -> None:
-            scan.findings += data["found"]
-            send("progress", {**data, "found": [f.to_dict() for f in data["found"]]})
+            def progress(data: dict) -> None:
+                scan.findings += data["found"]
+                tell("progress", **{**data, "found": [_told(f) for f in data["found"]]})
 
-        send("start", {"root": str(root)})
-        try:
+            tell("start", root=str(root))
             scan.result = engine.scan(root, scan.options, on_progress=progress, cancelled=scan.stop.is_set)
+            scan.known = () if scan.result.stopped else scan.options.custom_rules
             totals = scan.result.to_dict()
             del totals["findings"]  # the page already has them
-            send("done", totals)
-        except Exception as e:
-            traceback.print_exc()
-            send("error", {"message": f"the scan failed: {e}"})
+            tell("done", **totals)
+
+        self._stream(work)
+
+    @staticmethod
+    def _teller(send: Callable[..., None], scan: Scan) -> Callable[..., None]:
+        """A function that sends something to the page and stops the scan when the page is closed."""
+        def tell(kind: str, **data: Any) -> None:
+            try:
+                send(kind, **data)
+            except OSError:
+                scan.stop.set()
+        return tell
+
+    def api_look(self, body: dict) -> None:
+        """Look for the user's own phrases and patterns after they have changed, which takes much less time than a new scan."""
+        scan = self._scan_of(body)
+        cfg = config.load(scan.root)
+        scan.stop.set()  # another look that is still going on is out of date
+        with scan.looking:
+            scan.stop = threading.Event()
+
+            self._stream(lambda send: scan.look(cfg, self._teller(send, scan), self.server.changing))
 
     def api_stop(self, body: dict) -> None:
         scan = self.server.scans.get(_get(body, "scan", str))
@@ -371,19 +578,84 @@ class Handler(BaseHTTPRequestHandler):
     def api_context(self, body: dict) -> None:
         scan = self._scan_of(body, finished=False)
         index = _get(body, "index", int)
-        if not 0 <= index < len(scan.findings):
-            raise BadRequest("there is no such result")
+        if not 0 <= index < len(scan.findings) or index in scan.gone:
+            raise BadRequest("this result is no longer there")
         self._json(_context(scan, scan.findings[index]))
+
+    # Editing a file by hand
+
+    def api_edit(self, body: dict) -> None:
+        scan, rel = self._file(body)
+        cleaner.check_root(scan.root)
+        file = editing.opened(editing.read(scan.root, rel))
+        self._json({**file, **_marks(scan, rel, file["text"])})
+
+    def api_check(self, body: dict) -> None:
+        """What is in an edited text that is not saved yet, and with "diff" also how it differs from the file."""
+        scan, rel = self._file(body)
+        text = _get(body, "text", str)
+        data = editing.read(scan.root, rel, _get(body, "version", str))
+        after = editing.encoded(data, text)
+        answer = {**_marks(scan, rel, text), "problem": editing.broken(rel, data, after)}
+        if body.get("diff") is True:
+            diff = _diff(cleaner.Edit(rel, data, after, 0)) if after != data else []
+            answer.update(diff=diff[:DIFF_LINES], more_lines=max(len(diff) - DIFF_LINES, 0))
+        self._json(answer)
+
+    def api_cut(self, body: dict) -> None:
+        scan, rel = self._file(body)
+        self._json(editing.cut(rel, _get(body, "text", str), scan.options_now(), _get(body, "start", int)))
+
+    def api_write(self, body: dict) -> None:
+        scan, rel = self._file(body)
+        with self.server.changing:
+            self._json(editing.save(scan.root, rel, _get(body, "text", str), _get(body, "version", str), body.get("anyway") is True))
+
+    # Replacing words in many files
+
+    def _replacement(self, body: dict) -> editing.Replacement:
+        words = _get(body, "words", str)
+        if not words:
+            raise BadRequest("there is nothing to look for")
+        return editing.Replacement(words, _get(body, "by", str), body.get("exact") is not False)
+
+    def api_find(self, body: dict) -> None:
+        """Look for words in some files and show what replacing them would change."""
+        scan, paths = self._files(body)
+        cleaner.check_root(scan.root)
+        replacement = self._replacement(body)
+
+        def work(send: Callable[..., None]) -> None:
+            files, kept, same, told = [], [], [], 0.0
+            for number, rel in enumerate(paths):
+                if time.monotonic() - told > 0.1:
+                    told = time.monotonic()
+                    send("progress", done=number)
+                try:
+                    edit = replacement.edit(scan.root, rel)
+                    if edit and edit.after == edit.before:
+                        same.append(rel)
+                    elif edit:
+                        files.append({"caution": replacement.caution(scan.root, edit), **(_edit(edit) if len(files) < SHOWN_FILES else _edit(edit, 0))})
+                except (cleaner.CleanError, OSError) as e:
+                    kept.append((rel, str(e)))
+            send("done", files=files, kept=kept, same=same)
+
+        self._stream(work)
+
+    def api_replace(self, body: dict) -> None:
+        scan, paths = self._files(body)
+        with self.server.changing:
+            outcome, count = self._replacement(body).apply(scan.root, paths)
+        self._json({"root": str(scan.root), "count": count, **outcome.to_dict()})
+
+    # Cleaning
 
     def api_preview(self, body: dict) -> None:
         scan, findings = self._selected(body)
         plan = cleaner.plan(scan.root, findings, scan.options, checksums=scan.checksums(body.get("pinned") is True))
-        edits = []
-        for edit in plan.edits:
-            diff = _diff(edit)
-            edits.append({"path": edit.path, "count": edit.count, "diff": diff[:DIFF_LINES], "more": max(len(diff) - DIFF_LINES, 0)})
-        self._json({"moves": [{"path": m.path, "files": m.files} for m in plan.moves], "edits": edits, "kept": plan.kept,
-                    "pinned": plan.pinned, "all_lists": plan.all_lists})
+        self._json({"moves": [{"path": m.path, "files": m.files} for m in plan.moves], "edits": [_edit(edit) for edit in plan.edits],
+                    "kept": plan.kept, "pinned": plan.pinned, "all_lists": plan.all_lists})
 
     def api_clean(self, body: dict) -> None:
         scan, findings = self._selected(body)
@@ -391,6 +663,11 @@ class Handler(BaseHTTPRequestHandler):
             checksums = scan.checksums(body.get("pinned") is True)
             outcome = cleaner.apply(cleaner.plan(scan.root, findings, scan.options, checksums=checksums))
         self._json({"root": str(scan.root), **outcome.to_dict()})
+
+    def api_again(self, body: dict) -> None:
+        scan, paths = self._files(body)
+        with self.server.changing:
+            self._json(scan.again(paths))
 
     def api_accept(self, body: dict) -> None:
         """The user says these are no traces: leave them out of future scans."""
@@ -424,16 +701,18 @@ class Handler(BaseHTTPRequestHandler):
     def api_config(self, body: dict) -> None:
         root = _folder(body)
         raw = config.read_raw(root)
+        own, problem = [], None
         try:
-            config.load(root)
-            problem = None
+            own = _phrases(root)
         except config.ConfigError as e:
             problem = str(e)
-        self._json({"root": str(root), "exists": raw is not None, "config": raw or {}, "problem": problem,
+        self._json({"root": str(root), "exists": raw is not None, "config": raw or {}, "problem": problem, "phrases": own,
                     "accepted": config.baseline_lines(root)})
 
     def api_save(self, body: dict) -> None:
-        self._json({"file": str(config.save(_folder(body), _get(body, "changes", dict)))})
+        root = _folder(body)
+        with self.server.changing:
+            self._json({"file": str(config.save(root, _get(body, "changes", dict))), "phrases": _phrases(root)})
 
 
 class Server(ThreadingHTTPServer):

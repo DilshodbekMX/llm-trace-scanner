@@ -1,12 +1,13 @@
 // Running a scan and showing how far it is.
 
 import { $, amount, clock, complain, h, nameOf, pathParts, plainButton, plural, quiet, sentence } from "./dom.js";
-import { api } from "./api.js";
+import { api, ask } from "./api.js";
 import { chosenPath, chosenTools, remember, showButton, skipped } from "./form.js";
-import { addFindings, resetResults, settle, showResults, totals } from "./results.js";
-import { scan, setSure } from "./state.js";
+import { addFindings, mergeFindings, replaceFindings, resetResults, settle, showResults, totals } from "./results.js";
+import { filter, scan, setSure } from "./state.js";
 
-const progress = { started: 0, reading: 0 };
+const progress = { started: 0, reading: 0, turn: 1, waiting: new Map() };
+const last = { path: "", stopped: false }; // the scan that the results are from
 
 /** Go between the first page and the results. */
 function show(state) {
@@ -27,7 +28,7 @@ export async function startScan({ keepNotice = false } = {}) {
     id: crypto.randomUUID(), root: "", running: true, stopping: false, summary: "", ended: new Promise((resolve) => { end = resolve; }),
     findings: [], kept: new Set(), hidden: new Set(),
   });
-  Object.assign(progress, { started: Date.now(), reading: 0 });
+  Object.assign(progress, { started: Date.now(), reading: 0, turn: 1, waiting: new Map() });
   location.hash = "scan";
   $("none").hidden = true;
   $("ticks").replaceChildren();
@@ -61,13 +62,12 @@ export async function startScan({ keepNotice = false } = {}) {
     if (result) showDone(path, result);
     showButton();
     settle();
-    showTitle();
     end();
   }
 }
 
 /** The messages of the scanner, one JSON object per line. */
-async function* messages(body) {
+export async function* messages(body) {
   const reader = body.pipeThrough(new TextDecoderStream()).getReader();
   let rest = "";
   for (;;) {
@@ -127,7 +127,7 @@ function showProgress({ path, share, found, ...p }) {
   const [folder, file] = pathParts(path);
   $("now-folder").textContent = folder.textContent;
   $("now-file").textContent = file.textContent;
-  showTitle();
+  document.title = `${reading ? `${Math.floor(share * 100)}%` : "Listing"} - ${nameOf(scan.root || chosenPath())}`;
 }
 
 /** Mark the place in the bar where traces turned up. */
@@ -144,13 +144,6 @@ function addTick(share, count) {
   tick.style.opacity = String(Math.min(1, Number(tick.style.opacity) + 0.4 + Math.log10(count) * 0.3));
 }
 
-function showTitle() {
-  const name = nameOf(scan.root || chosenPath());
-  const { clean } = totals();
-  document.title = scan.running ? `${progress.share === null ? "Listing" : `${Math.floor(progress.share * 100)}%`} - ${name}`
-    : scan.root ? `${plural(clean, "trace")} to clean - ${name}` : "LLM Trace Scanner";
-}
-
 /* The end */
 
 function showDone(path, result) {
@@ -161,17 +154,43 @@ function showDone(path, result) {
   if (folders.length) left.push(`folders named ${folders.join(", ")}`);
   if (left.length) parts.push(`skipped ${left.join(", ")}`);
   if (result.suppressed) parts.push(`${amount(result.suppressed)} hidden by .llmscanignore`);
-  scan.summary = `${result.stopped ? "Stopped before the end. " : ""}${parts.join(", ")}.`;
+  const many = (result.too_many ?? []).map((what) => ` ${what} is in more than 10,000 places, and the others are not listed.`);
+  scan.summary = `${result.stopped ? "Stopped before the end. " : ""}${parts.join(", ")}.${many.join("")}`;
+  Object.assign(last, { path, stopped: result.stopped });
+  showOutcome();
+}
 
-  const { clean, sentences, reported, names } = totals();
-  if (!result.stopped) remember(path, { clean, sentences, reported });
-  if (clean + sentences + reported) return;
+/** Some files have changed. Look at them again, but not at everything else, which can take long. */
+export async function scanAgain(paths) {
+  const result = await ask("again", { scan: scan.id, paths });
+  inTurn(result.turn, () => replaceFindings(paths, result));
+}
+
+/** What has changed in the results after the user has added or removed a phrase. */
+export const takeFindings = (result) => inTurn(result.turn, () => mergeFindings(result));
+
+/** The scanner numbers its changes to the results, and they have to be made here in the same order. */
+function inTurn(turn, change) {
+  progress.waiting.set(turn ?? progress.turn, change); // versions before 2.2 have no numbers
+  while (progress.waiting.has(progress.turn)) {
+    progress.waiting.get(progress.turn)();
+    progress.waiting.delete(progress.turn++);
+  }
+  showOutcome();
+}
+
+/** Say so when nothing was found or nothing is left. */
+function showOutcome() {
+  const { clean, sentences, reported, names } = totals(), { path, stopped } = last;
+  if (!stopped) remember(path, { clean, sentences, reported });
+  const found = clean + sentences + reported > 0 || (names > 0 && filter.sure.has("low"));
+  $("none").hidden = found;
+  showResults(found);
+  if (found) return;
   const [title, text] = $("none").querySelectorAll("h1, p");
-  $("none").classList.toggle("partial", result.stopped);
-  $("none").querySelector("use").setAttribute("href", result.stopped ? "#i-about" : "#i-check");
-  title.textContent = result.stopped ? "No AI traces so far" : `No AI traces in ${nameOf(scan.root)}`;
+  $("none").classList.toggle("partial", stopped);
+  $("none").querySelector("use").setAttribute("href", stopped ? "#i-about" : "#i-check");
+  title.textContent = stopped ? "No AI traces so far" : `No AI traces in ${nameOf(scan.root)}`;
   text.replaceChildren(scan.summary, ...(names ? [` ${plural(names, "place")} only ${names === 1 ? "names" : "name"} an AI tool or model, which proves nothing on its own. `,
     plainButton(names === 1 ? "Show it" : "Show them", () => { $("none").hidden = true; showResults(true); setSure("low", true); })] : []));
-  $("none").hidden = false;
-  showResults(false);
 }

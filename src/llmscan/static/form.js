@@ -60,7 +60,8 @@ export async function showApplied() {
     const { exists, config, problem } = await ask("config", { path });
     if (path !== chosenPath()) return;
     const parts = [config.respect_gitignore && ".gitignore on", config.exclude?.length && `${config.exclude.length} skipped`,
-      config.llms?.length && plural(config.llms.length, "tool"), config.custom_patterns?.length && plural(config.custom_patterns.length, "own pattern")].filter(Boolean);
+      config.llms?.length && plural(config.llms.length, "tool"), config.custom_phrases?.length && plural(config.custom_phrases.length, "own phrase"),
+      config.custom_patterns?.length && plural(config.custom_patterns.length, "own pattern")].filter(Boolean);
     text = problem ? "The settings file has a mistake. " : exists ? `Saved settings: ${parts.join(", ") || "defaults"}. ` : "No saved settings. ";
   } catch {
     return;

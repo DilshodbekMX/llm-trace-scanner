@@ -50,7 +50,7 @@ def _scan(args: argparse.Namespace, *, changed: bool = False,
     options = engine.options_for(
         root, tools=[t.strip() for value in args.llm for t in value.split(",") if t.strip()], exclude=args.exclude,
         gitignore=args.gitignore, use_config=not args.no_config, min_confidence=args.confidence,
-        use_baseline=use_baseline and not args.no_baseline)
+        use_baseline=use_baseline and not args.no_baseline, phrases=[dict(zip(("find", "replace"), p.split("=>", 1))) for p in args.phrase])
     read = None
     if changed:
         only = files
@@ -197,7 +197,7 @@ def cmd_baseline(args: argparse.Namespace) -> int:
 
 def cmd_init(args: argparse.Namespace) -> int:
     root, _ = _target(args.path)
-    defaults = {"exclude": [], "respect_gitignore": False, "custom_patterns": [], "severity_overrides": {}}
+    defaults = {"exclude": [], "respect_gitignore": False, "custom_phrases": [], "custom_patterns": [], "severity_overrides": {}}
     for name, content in ((config.CONFIG_NAME, json.dumps(defaults, indent=2) + "\n"),
                           (config.BASELINE_NAME, config.BASELINE_HEADER)):
         path = root / name
@@ -232,6 +232,8 @@ def build_parser() -> argparse.ArgumentParser:
         if scans:
             p.add_argument("--llm", action="append", default=[], metavar="ID", help="only look for this tool; repeat or separate with commas")
             p.add_argument("--exclude", action="append", default=[], metavar="PATTERN", help="skip matching paths, written as in .gitignore")
+            p.add_argument("--phrase", action="append", default=[], metavar="WORDS[=>OTHERS]",
+                           help="also look for these words, and put others in their place when cleaning, or remove them; can be repeated")
             p.add_argument("--confidence", choices=CONFIDENCE, default="medium",
                            help="how certain a finding has to be; low adds every mention of a tool or model (default: medium)")
             p.add_argument("--gitignore", action="store_true", help="also skip what .gitignore lists")

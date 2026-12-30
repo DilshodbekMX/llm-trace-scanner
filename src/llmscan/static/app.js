@@ -1,16 +1,16 @@
 // Puts the page together: which part of it is open, its colours and its keys.
 
-import { $, complain, h } from "./dom.js";
-import { ask, meta, store } from "./api.js";
+import { $, complain, h, keyOf } from "./dom.js";
+import { ask, load, meta, store } from "./api.js";
 import { fillIn, placeMenu, startForm } from "./form.js";
-import { chooseAll, closeCurrent, isOpen, step, toggleCurrent } from "./results.js";
+import { chooseAll, closeCurrent, editCurrent, isOpen, step, toggleCurrent } from "./results.js";
 import { exportAs, review } from "./review.js";
 import { startScan, stopScan } from "./scan.js";
 import { loadSettings, startSettings } from "./settings.js";
 import { info, knownTools, scan, setFilter } from "./state.js";
 
 function showPage() {
-  const pages = ["scan", "settings", "about"];
+  const pages = ["scan", "phrases", "settings", "about"];
   const wanted = location.hash.slice(1);
   const page = pages.includes(wanted) ? wanted : "scan";
   for (const name of pages) {
@@ -22,6 +22,17 @@ function showPage() {
   $("side-facets").hidden = page !== "scan";
   scrollTo(0, 0);
   if (page === "settings") loadSettings();
+  if (page === "phrases") showPhrases();
+}
+
+/** These are only loaded when they are looked at. */
+async function showPhrases() {
+  try {
+    const { loadPhrases } = await load("./phrases.js");
+    await loadPhrases();
+  } catch (error) {
+    $("phrases-for").textContent = error.message;
+  }
 }
 
 /** The filters are at the side, or with the results when there is no room for a side. */
@@ -47,10 +58,10 @@ function showKnownTools() {
 }
 
 function onKey(event) {
-  if ($("dialog").open || document.querySelector(":popover-open")) return;
+  if (document.querySelector("dialog[open], :popover-open")) return;
   const typing = event.target.matches("input:not([type=checkbox], [type=radio]), textarea, select");
   const results = !$("results").hidden && !$("view-scan").hidden;
-  const inList = results && !typing && (event.target === document.body || event.target.closest("#groups"));
+  const inList = results && !typing && (event.target === document.body || event.target.closest("#results"));
   const run = event.key === "Enter" && (event.ctrlKey || event.metaKey) ? () => startScan()
     : event.ctrlKey || event.metaKey || event.altKey ? null
     : event.key === "Escape" && scan.running ? stopScan
@@ -58,7 +69,8 @@ function onKey(event) {
     : event.key === "/" && !typing && results ? () => $("search").focus()
     : event.key === "ArrowDown" && inList ? () => step(1)
     : event.key === "ArrowUp" && inList ? () => step(-1)
-    : event.key.toLowerCase() === "x" && inList ? toggleCurrent
+    : keyOf(event) === "x" && inList ? toggleCurrent
+    : keyOf(event) === "e" && inList ? editCurrent
     : null;
   if (!run) return;
   event.preventDefault();
@@ -78,12 +90,16 @@ $("form").addEventListener("submit", (event) => {
 $("search").addEventListener("input", (event) => setFilter({ text: event.target.value.trim().toLowerCase() }));
 $("all").addEventListener("change", (event) => chooseAll(event.target.checked));
 $("review").addEventListener("click", () => review());
+$("replace-button").addEventListener("click", () => load("./replace.js").then(({ openReplace }) => openReplace()).catch(complain));
 for (const button of $("export-menu").children) button.addEventListener("click", () => exportAs(button.dataset.format));
 $("theme").addEventListener("change", (event) => { store.set("theme", event.target.value || null); showTheme(); });
 $("known-search").addEventListener("input", showKnownTools);
 sided.addEventListener("change", placeFacets);
 addEventListener("hashchange", showPage);
-addEventListener("projectchange", () => !$("view-settings").hidden && loadSettings());
+addEventListener("projectchange", () => {
+  if (!$("view-settings").hidden) loadSettings();
+  if (!$("view-phrases").hidden) showPhrases();
+});
 addEventListener("keydown", onKey);
 
 const [last] = store.get("recent", []);

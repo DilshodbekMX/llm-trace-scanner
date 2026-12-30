@@ -13,11 +13,11 @@ from typing import Callable, Optional
 from urllib.parse import quote
 
 from llmscan import __version__
-from llmscan.engine import Finding, ScanResult, tool_name
+from llmscan.engine import MOST, Finding, ScanResult, tool_name
 from llmscan.rules import FILENAME_RULES, MOVE, PATH_RULES, REPORT, STRIP, SUGGEST, TEXT_RULES
 
 ACTION_LABELS = {MOVE: "moved to the backup", STRIP: "text removed", SUGGEST: "name cut out if you ask", REPORT: "reported only"}
-_COLUMNS = ("path", "line", "column", "llm", "id", "description", "match", "count", "confidence", "severity", "action")
+_COLUMNS = ("path", "line", "column", "llm", "id", "description", "match", "replacement", "count", "confidence", "severity", "action")
 _LEVELS = {"block": "error", "warn": "warning", "info": "note"}
 _UNSEEN = {"Cc", "Cf", "Cn", "Co", "Cs", "Zl", "Zp"}  # Unicode categories of control characters and the like
 
@@ -39,7 +39,9 @@ def location(f: Finding) -> str:
 def description(f: Finding) -> str:
     if f.path.endswith("/"):
         return f"{f.description}, {plural(f.count, 'file')}"
-    return f"{f.description}, {f.count:,} times" if f.count > 1 else f.description
+    what = f"{f.description}, to be replaced with \u201c{f.replacement}\u201d" if f.replacement else f.description
+    what = f"{what}, {f.count:,} times" if f.count > 1 else what
+    return f"{what}, left alone because you put in \u201c{f.yours}\u201d" if f.yours else what
 
 
 def summary(result: ScanResult) -> str:
@@ -76,6 +78,8 @@ def text(result: ScanResult, color: bool = False) -> str:
         out.append("Stopped early, so this list is not complete.")
     if not result.findings:
         out.append("No AI traces found.")
+    for what in result.too_many:
+        out.append(f"{what} is in more than {MOST:,} places, and the others are not in this list.")
     if result.below:
         out.append(f"{plural(result.below, 'less certain finding')} left out, mostly names of tools and models. "
                    "Add --confidence low to see them.")
@@ -106,7 +110,7 @@ def as_html(result: ScanResult) -> str:
     rows = "".join(
         f"<tr><td><code>{esc(location(f))}</code></td><td>{esc(tool_name(f.llm))}</td><td>{esc(description(f))}"
         f"{f'<br><code>{esc(f.match)}</code>' if f.match else ''}</td><td>{f.confidence}</td>"
-        f"<td>{ACTION_LABELS[f.action]}</td></tr>\n" for f in result.findings)
+        f"<td>{'text replaced' if f.replacement else ACTION_LABELS[f.action]}</td></tr>\n" for f in result.findings)
     tools = "".join(f"<tr><td>{esc(tool_name(t))}</td><td>{n:,}</td></tr>\n" for t, n in result.summary.items())
     return f"""<!doctype html>
 <html lang="en">

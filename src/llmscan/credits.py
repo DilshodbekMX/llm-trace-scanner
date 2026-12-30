@@ -42,7 +42,7 @@ THING = _any("""files? code scripts? modules? pages? documents? documentation do
 # What is left of "Most of the code in this file was written by NAME", says nothing about the project.
 _SMALL_WORDS = _any(r"""this these those it its the an? all most some many much half large big major few several rest majority of
     entire whole following below above here in everything almost first initial original i we is are was were has have
-    been also just things? 100% nb fyi btw disclaimer warning attention important heads_up credit now what one here's as good chunks? bulk bits? lots? share \w+ly""")
+    been also just things? 100% nb fyi btw disclaimer warning attention important caution status heads_up credit now what one here's as good chunks? bulk bits? lots? share \w+ly""")
 # A noun or two that say what a comment stands next to, as in "this retry loop".
 _NOUNS = (r"(?:(?!(?:to|for|from|with|without|because|since|so|but|and|or|which|that|who|when|while|if|unless|as|in|on|at|by|of|after|"
           r"before|until|is|was|are|were|has|have|had|do|does|did|can|could|should|must|will|would|may|instead|using|via|through|into|"
@@ -50,6 +50,12 @@ _NOUNS = (r"(?:(?!(?:to|for|from|with|without|because|since|so|but|and|or|which|
 _SMALL_WORD = re.compile(rf"(?:{_SMALL_WORDS}|{THING})(?:\s*:)?\s+", re.I)
 _THIS_WAS = re.compile(rf"(?:this|these|that)\s+(?:{_NOUNS}\s+){{1,3}}(?:was|were|(?:has|have)\s+been)\s+(?:\w+ly\s+)*", re.I)
 _UZBEK_LEAD = re.compile(uzbek.LEAD, re.I)
+# "Please note that ...", "As of today, ...", "However, ..."
+_INTRO = re.compile(r"(?:(?:(?:please\s+)?(?:note|be\s+(?:aware|advised|warned)|keep\s+in\s+mind|remember)(?:\s+that|\s*[:,])|"
+                    r"(?:so\s+far|to\s+date|until\s+now|as\s+of\s+(?:now|today|\d[\w./-]*)|at\s+(?:this|the)\s+(?:stage|time|point|moment)(?:\s+of\s+writing)?|"
+                    r"however|also|and|but|so|yet)\s*,?)\s+)+", re.I)
+_SUBJECT = re.compile(r"(?:the|these|those|its|our|my|all|any|some|most)\s+(?:(?!(?:that|which|who|whose|if|when|while|where|until|unless|because|since|as|so|for|to)\b)"
+                      r"[\w'-]+\s+){1,4}", re.I)
 
 # "Made with NAME" is as clear as "made by NAME".
 _MADE = r"(?:(?:auto|co|re|vibe|pair)[\s-]?)?" + _any("""generated created written rewritten authored produced built made coded
@@ -199,11 +205,40 @@ _ONLY_COMPARED = re.compile(rf"\b(?:not|no|without|except|excluding|instead\s+of
 _AND = re.compile(rf"(?:[&+]|\b(?:and|with|va|hamda)|\b(?:i|me|myself),)\s+{_MARKUP}$", re.I)
 _ADDRESS = re.compile(r"\s*<[^<>@\s]+@(?!anthropic\.com)", re.I)
 
+# "No human has reviewed it", which the tools add to what they have made. "Nobody has reviewed it" is what people say as well.
+_HUMAN = r"(?:human(?:s|\s+(?:beings?|eyes|(?:reviewer|expert|editor|reader|developer|engineer|translator|maintainer|programmer)s?))?|persons?|people)"
+_A_HUMAN = rf"(?:(?:an?|any|the|another|one|actual|real|living|single|other|qualified)\s+){{0,3}}{_HUMAN}"
+_CHECKED = _any("""reviewed checked verified validated proofread read(?!\\s+(?:access|permissions?|rights?)) edited corrected approved audited inspected
+    examined vetted tested confirmed seen touched written double_?checked cross_?checked looked_(?:at|over|through|into) gone_(?:over|through)
+    signed_off(?:_on)?""")
+_SO_FAR = r"(?:(?:yet|ever|even|also|still|so\s+far|\w+ly)\s+){0,2}"
+_CHECKS = rf"{_CHECKED}(?:(?:\s*,\s*(?:(?:and|or|nor)\s+)?|\s+(?:and|or|nor)\s+|/){_SO_FAR}{_CHECKED}){{0,3}}"
+_ALL_THIS = (rf"(?:(?:any(?:thing)?|a\s+(?:single\s+)?(?:line|word|part|bit))\s+(?:of|in)\s+)?(?:them|{_THIS})"
+             rf"(?:\s+(?:in|of|on)\s+(?:this|the|these)\s+{THING}\b)?")
+_HAS_NOT = r"(?:has|have|had|is|are|was|were)(?:n['\u2019]t|\s+not|\s+never)"
+_REVIEW = r"human\s+(?:review|oversight|check(?:ing|s)?|verification|validation|proofreading|editing|approval|sign[\s-]?off)"
+NO_HUMAN = "(?:(?:" + "|".join((
+    rf"(?:no|zero|not\s+(?:a|one)(?:\s+single)?)\s+(?:(?:actual|real|living|single|other)\s+)?{_HUMAN}\s+(?:(?:has|have|had)\s+)?{_SO_FAR}"
+    rf"(?:{_CHECKS}|wrote)(?:\s+{_ALL_THIS})?",
+    rf"(?:(?:(?:it|this|they|these|which)\s+)?{_HAS_NOT}|not|never)\s+{_SO_FAR}(?:been\s+)?{_SO_FAR}(?:{_CHECKS}\s+by\s+{_A_HUMAN}|human[\s-]+{_CHECKED})",
+    rf"(?:(?:has|have|is|are)\s+)?(?:yet|still)\s+to\s+be\s+{_SO_FAR}{_CHECKS}\s+by\s+{_A_HUMAN}",
+    rf"(?:un(?:reviewed|checked|verified|edited|validated|tested)\s+by\s+{_A_HUMAN}|{_CHECKS}\s+by\s+no\s+{_HUMAN})",
+    rf"(?:an?\s+|any\s+)?humans?\s+(?:has|have|had)(?:n['\u2019]t|\s+not|\s+never)\s+{_SO_FAR}{_CHECKS}(?:\s+{_ALL_THIS})?",
+    rf"no\s+{_REVIEW}\s+(?:(?:has|have|was|were)\s+(?:\w+ly\s+)?(?:been\s+)?(?:done|performed|carried\s+out|conducted|made)|(?:took|has\s+taken)\s+place)",
+    rf"without\s+(?:any\s+)?{_REVIEW}")) + (
+    r")(?:\s+(?:yet|so\s+far|at\s+all|for\s+(?:accuracy|errors?|correctness|quality|mistakes|bugs|completeness)|"
+    r"before\s+(?:publication|publishing|release|merging|submission|use)|at\s+(?:this|the)\s+(?:stage|time|point|moment)(?:\s+of\s+writing)?))*|") + (
+    uzbek.NO_HUMAN + ")")
+# Next to a credit, words that do not say who has not looked at it are about the same thing.
+_NOBODY = (rf"(?:(?:nobody|no[\s-]one)\s+(?:has\s+)?{_SO_FAR}{_CHECKS}(?:\s+{_ALL_THIS})?|un(?:reviewed|checked|verified|edited)|"
+           rf"(?:(?:(?:it|this)\s+)?{_HAS_NOT}|not)\s+{_SO_FAR}(?:been\s+)?(?:reviewed|checked|verified|edited)(?!\s+(?:by|for|against|with|in|on)\b))(?:\s+yet)?")
+
 # Words that may follow the tool's name without carrying information of their own.
 _AI = (r"(?:claude|chatgpt|gpt|gemini|grok|sonnet|opus|haiku|codex|cursor|copilot|deepseek|qwen|llama|mistral)[\w.-]*|an?|the|ai|"
        r"llm|cli|code|assistant|model|tool|agent|sub-?agent|coding|workflow|anthropic|openai|google|xai|microsoft|github|jetbrains")
 _TRIVIAL = re.compile(
-    rf"https?://[^\s)]+|<[^>\n]*>|v?\d[\w:./+-]*|(?:{_AI}|by|from|on|at|in|as|of|and|about|around|version|ver|edited|"
+    rf"https?://[^\s)]+|<[^>\n]*>|v?\d[\w:./+-]*|(?:(?:and|but|so|yet|though|although)\s+)?(?:{NO_HUMAN}|{_NOBODY})(?!\w)|"
+    rf"(?:{_AI}|by|from|on|at|in|as|of|and|about|around|version|ver|edited|"
     r"do\s+not\s+edit|don't\s+edit|manually|content|file|text|document|summary|sessions?|passe?s?|prompts?|chats?|minutes?|hours?|days?|"
     r"outputs?|answers?|suggestions?|here|below|above|this|that|one|it|for\s+(?:me|us)|itself|alone|again|too|lol|\w+ly|"
     r"jan\w*|feb\w*|mar(?:ch)?|apr\w*|may|june?|july?|aug\w*|sep\w*|oct\w*|nov\w*|dec\w*|utc|gmt|am|pm|"
@@ -245,6 +280,8 @@ def leads(line: str, start: int, end: int) -> bool:
     """Whether the words in front of a credit say nothing worth keeping, as in "Most of this file was written by"."""
     while start < end and line[start] in " \t":
         start += 1
+    intro = _INTRO.match(line, start, end)
+    start = intro.end() if intro else start
     if _UZBEK_LEAD.fullmatch(line, start, end):
         return True
     while start < end:
@@ -255,6 +292,11 @@ def leads(line: str, start: int, end: int) -> bool:
             return False
         start = word.end()
     return True
+
+
+def has_subject(line: str, start: int, end: int) -> bool:
+    """Whether the words in front of a statement are what it is about, as in "The labels have not been checked by a human"."""
+    return _SUBJECT.fullmatch(line, start, end) is not None
 
 
 _LAST_WORD = re.compile(r"[\s-]+\w+\s*(?:$|[.!)\]])")

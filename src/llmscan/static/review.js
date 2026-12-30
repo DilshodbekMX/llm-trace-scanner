@@ -4,21 +4,21 @@ import { $, amount, complain, h, icon, iconButton, notice, pathParts, plural, se
 import { api, ask } from "./api.js";
 import { codeLines } from "./detail.js";
 import { chosen, renderCounts } from "./results.js";
-import { startScan, stopScan } from "./scan.js";
+import { scanAgain, startScan, stopScan } from "./scan.js";
 import { scan } from "./state.js";
 
 const dialog = $("dialog");
 const close = () => dialog.close();
 
-function part(sign, title, count, ...content) {
+export function part(sign, title, count, ...content) {
   return count ? h("section", {}, h("h3", {}, icon(sign), title, h("b", {}, amount(count))), content) : null;
 }
 
-const fileList = (items) => h("ul", {}, items.map(([path, note]) => h("li", {}, h("code", { className: "path" }, pathParts(path)), note ? h("span", { className: "note" }, note) : null)));
+export const fileList = (items) => h("ul", {}, items.map(([path, note]) => h("li", {}, h("code", { className: "path" }, pathParts(path)), note ? h("span", { className: "note" }, note) : null)));
 
-function editedFile({ path, count, diff, more }, open) {
+export function editedFile({ path, count, diff, more }, open, unit = "trace", remark = null) {
   return h("details", { open },
-    h("summary", {}, icon("right"), h("code", { className: "path" }, pathParts(path)), h("span", { className: "note" }, plural(count, "trace"))),
+    h("summary", {}, icon("right"), h("code", { className: "path" }, pathParts(path)), remark, h("span", { className: "note" }, plural(count, unit))),
     h("div", { className: "code" }, codeLines(diff), more ? h("div", { className: "note" }, h("span", {}, `and ${plural(more, "more line")}`)) : null));
 }
 
@@ -60,18 +60,21 @@ export async function review(pinned = false) {
   (total ? go : dialog.querySelector("footer button")).focus();
 }
 
-const reasons = (kept) => kept.map(([path, reason]) => `${path}: ${reason}`);
+export const reasons = (kept) => kept.map(([path, reason]) => `${path}: ${reason}`);
+
+/** Show what is left in files that have changed. */
+export const lookAgain = (paths) => scanAgain(paths).catch(() => startScan({ keepNotice: true })); // it may know them no more
 
 async function clean(selected, pinned, button) {
   button.disabled = true;
   button.textContent = "Cleaning";
   try {
     const { root, backup, moved, edited, kept } = await ask("clean", { scan: scan.id, selected, pinned });
+    await lookAgain([...moved, ...edited]);
     const done = [moved.length && `${plural(moved.length, "item")} moved`, edited.length && `${plural(edited.length, "file")} edited`].filter(Boolean);
     notice(done.length ? `Cleaned: ${done.join(", ")}.${kept.length ? ` ${plural(kept.length, "item")} left alone:` : ""}` : "Nothing was changed:", {
-      bad: !done.length, list: reasons(kept), action: backup && { label: "Undo", run: () => restore(root, backup) },
+      bad: !done.length, list: reasons(kept), actions: backup ? [{ label: "Undo", run: () => restore(root, backup) }] : [],
     });
-    startScan({ keepNotice: true });
   } catch (error) {
     complain(error);
   } finally {
@@ -80,7 +83,8 @@ async function clean(selected, pinned, button) {
 }
 
 export async function restore(path, backup) {
-  if (scan.running && (!scan.root || scan.root === path)) { // what it has read so far is about to change
+  const running = scan.running && (!scan.root || scan.root === path);
+  if (running) { // what it has read so far is about to change
     await stopScan();
     await scan.ended;
   }
@@ -88,7 +92,8 @@ export async function restore(path, backup) {
     const { moved, edited, kept } = await ask("restore", { path, backup });
     const back = plural(moved.length + edited.length, "item");
     notice(kept.length ? `Put back ${back}. These stayed in the backup:` : `Put back ${back}. The project is as it was before.`, { bad: kept.length > 0, list: reasons(kept) });
-    if (scan.root === path) startScan({ keepNotice: true });
+    if (running) startScan({ keepNotice: true });
+    else if (scan.root === path) await lookAgain([...moved, ...edited]);
   } catch (error) {
     complain(error);
   }

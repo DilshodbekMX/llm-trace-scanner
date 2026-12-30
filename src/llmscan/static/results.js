@@ -1,16 +1,16 @@
 // The list of results: what is in it, what is ticked and which one is open.
 
 import { $, amount, complain, h, icon, nameOf, notice, pathParts, plainButton, plural, quiet, split } from "./dom.js";
-import { api, ask } from "./api.js";
-import { about, showDetail, showSummary } from "./detail.js";
+import { api, ask, load } from "./api.js";
+import { about, brief, showDetail, showSummary } from "./detail.js";
 import { renderFacets } from "./facets.js";
-import { VIEWS, cleanable, filter, label, onFilter, passes, scan, setFilter, setSure, viewOf } from "./state.js";
+import { VIEWS, cleanable, filter, filtering, label, onFilter, passes, scan, setFilter, setSure, viewOf, wide } from "./state.js";
 
 const PAGE = 150; // results added to the page at a time
-const wide = matchMedia("(min-width: 84.01rem)"); // there is room for the open result beside the list
+const FEW = 30; // changed files that are replaced in the list one by one, so that it stays where it is
 const smooth = () => (matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth");
 
-const list = { visible: { clean: [], sentences: [], reported: [] }, rendered: 0, groups: new Map(), current: null };
+const list = { visible: { clean: [], sentences: [], reported: [] }, rendered: 0, groups: new Map(), current: null, order: null };
 const shownNow = () => list.visible[filter.view];
 const matches = (index) => !scan.hidden.has(index) && Object.values(passes(scan.findings[index])).every(Boolean);
 const rowOf = (index) => $("groups").querySelector(`.row[data-index="${index}"]`);
@@ -26,10 +26,10 @@ export function totals() {
 }
 
 export function resetResults() {
-  Object.assign(filter, { view: "clean", picked: false, text: "", tool: null, folder: "" });
+  Object.assign(filter, { view: "clean", picked: false, text: "", tool: null, folder: "", types: new Set(), phrase: null });
   $("search").value = "";
   list.visible = { clean: [], sentences: [], reported: [] };
-  list.current = null;
+  list.current = list.order = null;
   resetRows();
   showResults(false);
 }
@@ -49,8 +49,11 @@ export function addFindings(found) {
   chooseView();
   if (list.rendered < PAGE) renderMore(PAGE - list.rendered);
   renderCounts();
-  if (list.current === null) showSummary();
+  overview();
 }
+
+/** The numbers and charts, unless an open result is in their place. */
+const overview = () => { if (list.current === null || !wide.matches) showSummary(); };
 
 /** Until the user picks a view, show the first one that has something in it. */
 function chooseView() {
@@ -67,10 +70,22 @@ function resetRows() {
   $("groups").replaceChildren();
 }
 
+/** The numbers of all results, with those of a file together and from its top to its end. */
+function inOrder() {
+  const first = new Map();
+  scan.findings.forEach(({ path }, index) => first.has(path) || first.set(path, index));
+  return Object.keys(scan.findings).map(Number).sort((a, b) => {
+    const one = scan.findings[a], other = scan.findings[b];
+    return first.get(one.path) - first.get(other.path) || (one.line ?? 0) - (other.line ?? 0) || (one.column ?? 0) - (other.column ?? 0) || a - b;
+  });
+}
+
 export function renderList() {
   list.visible = { clean: [], sentences: [], reported: [] };
   resetRows();
-  scan.findings.forEach((finding, index) => matches(index) && list.visible[viewOf(finding)].push(index));
+  const add = (index) => matches(index) && list.visible[viewOf(scan.findings[index])].push(index);
+  if (list.order) list.order.forEach(add);
+  else scan.findings.forEach((_, index) => add(index)); // a scan finds them in this order
   chooseView();
   renderMore();
   renderCounts();
@@ -85,7 +100,7 @@ export function settle() {
   const first = Object.keys(VIEWS).find((name) => list.visible[name].length);
   if (first && first !== filter.view && !filter.picked && list.current === null && scrollY < 100) return setFilter({ view: first });
   renderCounts();
-  if (list.current === null) showSummary();
+  overview();
 }
 wide.addEventListener("change", renderList);
 
@@ -133,7 +148,7 @@ function resultRow(index, f) {
   const box = cleanable(index)
     ? h("input", { type: "checkbox", checked: !scan.kept.has(index), "data-tick": index, ariaLabel: `Clean ${f.match ?? f.path}`, onchange: (event) => choose([index], event.target.checked) })
     : null;
-  const what = about(f);
+  const what = brief(f);
   const [before, trace, after] = split(f.match ?? nameOf(f.path), f.highlight ?? [0, Infinity]);
   return h("div", { className: `row${f.category === "file" ? " file" : ""}${scan.running ? " arrived" : ""}`, "data-index": index }, box,
     h("button", { type: "button", className: "open", ariaExpanded: wide.matches ? null : "false", onclick: () => open(index) },
@@ -141,13 +156,13 @@ function resultRow(index, f) {
         ? h("span", { className: "path mono" }, icon(f.path.endsWith("/") ? "folder" : "file"), h("span", {}, pathParts(f.path)))
         : [h("span", { className: "where" }, f.line ?? "name"),
           h("span", { className: "text", title: f.match }, h("span", {}, h("bdi", {}, before, "\u200e")), h("mark", {}, trace), h("span", {}, after))],
-      h("span", { className: "what", title: what }, what),
+      h("span", { className: "what", title: about(f) }, what),
       icon("right")));
 }
 
 /* The open result */
 
-const actions = { tick: choose, hide: accept };
+const actions = { tick: choose, hide: accept, edit };
 
 /** Show a result beside the list, or below its row when there is no room beside it. */
 function open(index, focus = false) {
@@ -185,6 +200,96 @@ export function step(by) {
   if (next === undefined) return;
   while (!rowOf(next)) renderMore();
   open(next, true);
+}
+
+/** Edit the file of a result. */
+async function edit(index) {
+  const editor = await load("./editor.js").catch(complain);
+  await editor?.edit(index);
+  if (document.activeElement === document.body && list.current !== null) rowOf(list.current)?.querySelector(".open").focus({ preventScroll: true });
+}
+export const editCurrent = () => list.current !== null && edit(list.current);
+
+export const openFinding = () => (list.current === null ? null : scan.findings[list.current]);
+
+/** The files that have results, or only those in the list. */
+export function filePaths(listed) {
+  const indexes = listed ? Object.values(list.visible).flat() : [...scan.findings.keys()].filter((index) => scan.findings[index] && !scan.hidden.has(index));
+  return [...new Set(indexes.map((index) => scan.findings[index].path))].filter((path) => !path.endsWith("/"));
+}
+
+/** Some files have changed. What is in them now takes the numbers of their earlier results, so that all others keep theirs. */
+export function replaceFindings(paths, { found, gone }) {
+  const old = new Map(paths.map((path) => [path, new Set()])), now = new Map(paths.map((path) => [path, []]));
+  const same = (f) => `${f.path}\n${f.id}\n${f.match}`, kept = new Map();
+  scan.findings.forEach((f, index) => {
+    if (!old.has(f.path)) return;
+    old.get(f.path).add(index);
+    kept.set(same(f), scan.kept.has(index));
+  });
+  for (const { index, finding } of found) {
+    now.get(finding.path)?.push(index);
+    if (scan.findings[index] === finding) continue; // nothing has changed about it
+    scan.findings[index] = finding;
+    scan.hidden.delete(index);
+    if (kept.get(same(finding)) ?? finding.action === "suggest") scan.kept.add(index);
+    else scan.kept.delete(index);
+  }
+
+  const at = shownNow().indexOf(list.current), few = paths.length <= FEW;
+  if (few) for (const path of paths) replaceRows(path, [...old.get(path)], now.get(path).filter(matches));
+  for (const index of gone) delete scan.findings[index]; // this leaves a hole, which forEach and filter pass over
+  list.order = inOrder();
+  if (!few) return renderList();
+  chooseView();
+  renderMore(list.rendered ? 0 : PAGE);
+  renderCounts();
+  overview();
+  if (list.current === null || !paths.some((path) => old.get(path).has(list.current))) return;
+  const next = shownNow()[Math.min(at, shownNow().length - 1)]; // when it is gone, the one after it is in its place
+  if (wide.matches && next !== undefined && rowOf(next)) open(next);
+  else closeCurrent();
+}
+
+/** Some results are new and some are gone, while the others in the same files are as they were. */
+export function mergeFindings({ found, gone }) {
+  const paths = new Set([...found.map(({ finding }) => finding.path), ...gone.map((index) => scan.findings[index].path)]);
+  const now = new Map(found.map(({ index, finding }) => [index, finding])), lost = new Set(gone);
+  scan.findings.forEach((finding, index) => { if (paths.has(finding.path) && !lost.has(index) && !now.has(index)) now.set(index, finding); });
+  const all = [...now].map(([index, finding]) => ({ index, finding })).sort((a, b) => (a.finding.line ?? 0) - (b.finding.line ?? 0) || (a.finding.column ?? 0) - (b.finding.column ?? 0));
+  replaceFindings([...paths], { found: all, gone });
+}
+
+/** Show the results that a file has now where its old ones were, and leave the rest of the list as it is. */
+function replaceRows(path, old, now) {
+  const pathOf = (index) => scan.findings[index].path, first = Math.min(...old, ...now);
+  let rows, next;
+  for (const [view, visible] of Object.entries(list.visible)) {
+    const others = visible.filter((index) => !old.includes(index)), here = now.filter((index) => viewOf(scan.findings[index]) === view);
+    let at = visible.findIndex((index) => old.includes(index));
+    if (at < 0) { // none of them was here, so go by the order in which the scan came to the files
+      at = others.findIndex((index, i) => index > first && others.findIndex((other) => pathOf(other) === pathOf(index)) === i);
+      if (at < 0) at = others.length;
+    }
+    list.visible[view] = others.toSpliced(at, 0, ...here);
+    if (view === filter.view) [rows, next] = [here, at < list.rendered ? others[at] : undefined];
+  }
+
+  const group = list.groups.get(path);
+  if (!group) {
+    if (next === undefined || !rows.length) return; // they are added when the list is scrolled to them
+    list.rendered += rows.length;
+    rows.forEach(addRow);
+    list.groups.get(pathOf(next)).node.before(list.groups.get(path).node);
+    return;
+  }
+  list.rendered += rows.length - group.indexes.length;
+  group.node.replaceChildren();
+  Object.assign(group, { indexes: [], head: null, total: null });
+  rows.forEach(addRow);
+  if (rows.length) return;
+  group.node.remove();
+  list.groups.delete(path);
 }
 
 export const isOpen = () => wide.matches && list.current !== null;
@@ -228,11 +333,12 @@ export function renderCounts() {
   $("review").textContent = wanted ? `Review ${plural(wanted, "change")}` : "Review changes";
   $("review").disabled = scan.running || !wanted;
   $("review").title = scan.running ? "You can clean when the scan is over" : "";
-  $("export-button").disabled = scan.running;
+  $("export-button").disabled = $("replace-button").disabled = scan.running;
+  if (!scan.running) document.title = scan.root ? `${plural(totals().clean, "trace")} to clean - ${nameOf(scan.root)}` : "LLM Trace Scanner";
   $("summary").textContent = scan.running ? "" : scan.summary;
 
   $("nothing").hidden = here.length > 0;
-  $("nothing").textContent = filter.text || filter.tool || filter.folder || filter.sure.size < 2 ? "Nothing here matches the filters." : scan.running ? "Nothing here so far." : "Nothing here.";
+  $("nothing").textContent = filtering() ? "Nothing here matches the filters." : scan.running ? "Nothing here so far." : "Nothing here.";
 
   const names = filter.view !== "reported" || filter.sure.has("low") ? 0
     : scan.findings.filter((f, index) => f.confidence === "low" && !scan.hidden.has(index) && Object.entries(passes(f)).every(([key, ok]) => ok || key === "sure")).length;
@@ -243,7 +349,8 @@ export function renderCounts() {
   }
 
   const chip = (text, clear) => h("button", { type: "button", title: "Show everything again", onclick: () => setFilter(clear) }, text, icon("close"));
-  $("filters").replaceChildren(...[filter.tool && chip(label(filter.tool), { tool: null }), filter.folder && chip(filter.folder, { folder: "" })].filter(Boolean));
+  $("filters").replaceChildren(...[filter.phrase && chip(`\u201c${filter.phrase.find}\u201d`, { phrase: null }), filter.tool && chip(label(filter.tool), { tool: null }), filter.folder && chip(filter.folder, { folder: "" }),
+    ...[...filter.types].map((type) => chip(type, { types: new Set([...filter.types].filter((other) => other !== type)) }))].filter(Boolean));
 }
 
 /* Results that are no traces */
@@ -264,7 +371,7 @@ async function accept(index) {
     const { root, added } = await ask("accept", { scan: scan.id, selected: [index] });
     hideAll(pairs, true);
     notice(`${path} is hidden from now on for this rule. It was added to .llmscanignore.`, {
-      action: { label: "Undo", run: () => api("forget", { path: root, lines: added }).then(() => { hideAll(pairs, false); quiet(); }, complain) },
+      actions: [{ label: "Undo", run: () => api("forget", { path: root, lines: added }).then(() => { hideAll(pairs, false); quiet(); }, complain) }],
     });
   } catch (error) {
     complain(error);

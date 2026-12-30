@@ -108,9 +108,9 @@ async function save(event) {
   const button = $("save");
   button.disabled = true;
   try {
-    const config = collect();
-    await api("save", { path: project.root, changes: config });
-    project.saved = config;
+    const { custom_phrases: phrases, ...changes } = collect(); // the page for phrases may have saved others since
+    await api("save", { path: project.root, changes });
+    project.saved = { ...changes, ...(phrases && { custom_phrases: phrases }) };
     show(false);
     showApplied();
   } catch (error) {

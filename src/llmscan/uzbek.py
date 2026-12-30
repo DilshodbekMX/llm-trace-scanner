@@ -1,4 +1,7 @@
-"""Credits in Uzbek, such as "Claude yaratgan" or "ChatGPT yordamida yozilgan", in the Latin and Cyrillic alphabets."""
+"""Credits in Uzbek, such as "Claude yaratgan" or "ChatGPT yordamida yozilgan", in the Latin and Cyrillic alphabets.
+
+Also "Inson tomonidan tekshirilmagan", which says that no human has checked something.
+"""
 
 from __future__ import annotations
 
@@ -7,14 +10,14 @@ import re
 _LETTERS = dict(zip(
     "sh ch ya yo yu ts o' g' ' a b d e f g h i j k l m n o p q r s t u v x y z".split(),
     "ш ч я ё ю ц ў ғ ъ а б д е ф г ҳ и ж к л м н о п қ р с т у в х й з".split()))
-_APOSTROPHE = "['`\u2018\u2019\u02bb\u02bc]"
+APOSTROPHE = "['`\u2018\u2019\u02bb\u02bc]"
 
 
 def words(*phrases: str) -> str:
     """A pattern for any of these phrases, written in either alphabet."""
     cyrillic = (re.sub("|".join(_LETTERS), lambda m: _LETTERS[m.group()], p) for p in phrases)
     longest_first = sorted({*phrases, *cyrillic}, key=lambda p: (-len(p), p))
-    return "(?:" + "|".join(p.replace("'", _APOSTROPHE).replace(" ", r"\s+") for p in longest_first) + ")"
+    return "(?:" + "|".join(p.replace("'", APOSTROPHE).replace(" ", r"\s+") for p in longest_first) + ")"
 
 
 def forms(stems: str, endings: str) -> str:
@@ -34,7 +37,7 @@ TRIVIAL = THINGS + "|" + words("yil", "kun", "yanvar", "fevral", "mart", "iyun",
 
 _HELPED = words("yordamida", "yordami bilan", "orqali", "vositasida")
 _HOW = words("tomonidan", "yordamida", "yordami bilan", "orqali", "bilan", "vositasida")
-_CASE = rf"(?:{_APOSTROPHE}|-|\s)?{words('da', 'dan', 'ning')}"
+_CASE = rf"(?:{APOSTROPHE}|-|\s)?{words('da', 'dan', 'ning')}"
 _GENERATED = forms("generatsiya_qil,generatsiya_qilin", "gan,di")
 _MADE = "(?:" + forms("yarat,yoz,tuz,yasa,tayyorla,qil,ishlab_chiq,generatsiya_qil,tuzat,to'g'rila,tekshir,o'zgartir,yangila,"
                       "optimallashtir,yaxshila,tahrirla,qo'sh,tarjima_qil,taklif_qil,taklif_et,tavsiya_qil,ko'rib_chiq",
@@ -63,10 +66,20 @@ HELPED = re.compile(rf"{_CLOSE}(?:{_CASE})?\s+{_HELPED}\s+(?:{_ADVERBS}\s+)*{_WH
 # "NAME yordamida", "NAME javobi" and "NAME'ga rahmat", which are credits when nothing else is said.
 ALONE = re.compile(rf"{_CLOSE}(?:\s+(?:{words('yordamida', 'yordami', 'yordami bilan', 'javobi', 'kodi', 'yechimi', 'taklifi')}|"
                    rf"{words('bergan', 'yozgan', 'taklif qilgan')}\s+{THINGS})|"
-                   rf"(?:{_APOSTROPHE}|-|\s)?{words('ga')}\s+{words('rahmat')}){_END}", re.I)
+                   rf"(?:{APOSTROPHE}|-|\s)?{words('ga')}\s+{words('rahmat')}){_END}", re.I)
 # "Ali va NAME yaratgan" and "NAME va Ali yaratgan"
 AND_BEFORE = re.compile(rf"(?<=\w)\s+{words('va', 'hamda')}\s+$", re.I)
 AND_AFTER = re.compile(rf"\s+{words('va', 'hamda')}\s+(?=[\w'-]+(?:\s+[\w'-]+)?{_BY_IT}{_MADE}{_END})", re.I)
+
+# "Hech bir inson tekshirmagan" and "Hali inson tomonidan ko'rib chiqilmagan"
+_HUMAN = words("inson", "odam", "kishi") + words("lar") + "?"
+_NOT_ONE = words("hech bir", "hech qanday", "hech qaysi", "birorta", "birorta ham", "bironta", "bironta ham", "biror")
+_SO_FAR = words("hali", "hali ham", "hanuz", "hozircha", "haligacha", "hozirgacha", "shu paytgacha")
+_LOOKED = forms("tekshir,tekshirib_chiq,tekshirib_ko'r,ko'rib_chiq,o'qi,o'qib_chiq,tasdiqla,tahrirla,yoz", "magan,madi")
+_WAS_LOOKED_AT = forms("tekshiril,tekshirib_chiqil,ko'rib_chiqil,o'qil,o'qib_chiqil,tasdiqlan,tahrirlan,yozil", "magan,madi")
+_CHECK = words("tekshiruvidan", "ko'rigidan", "nazoratidan") + r"\s+" + words("o'tmagan", "o'tkazilmagan")
+NO_HUMAN = (rf"(?:{_SO_FAR}\s+)?{_WHAT}(?:{_SO_FAR}\s+)?(?:{_NOT_ONE}\s+)?{_HUMAN}\s+"
+            rf"(?:{words('tomonidan')}\s+(?:{_SO_FAR}\s+)?{_WAS_LOOKED_AT}|(?:{_SO_FAR}\s+)?{_WHAT}{_LOOKED}|{_CHECK}){_END}")
 
 # What stands in front of the name in "Muallif: Claude".
 LABEL = rf"{_LABEL}{words('i', 'lar', 'lari')}?\s*:\s*|{words('rahmat')}[,:]?\s+"

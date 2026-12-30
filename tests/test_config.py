@@ -26,6 +26,18 @@ BAD = [
     ('{"custom_patterns": [{"id": "x", "regex": "a", "action": "move"}]}', "action must be one of: report, strip"),
     ('{"custom_patterns": [{"id": "x", "regex": "a", "confidence": "sure"}]}', "confidence must be one of"),
     ('{"custom_patterns": [{"id": "x", "regex": "a", "colour": "red"}]}', "unknown key: colour"),
+    ('{"custom_phrases": {}}', "custom_phrases must be a list"),
+    ('{"custom_phrases": ["a b"]}', r"custom_phrases\[0\] must be an object"),
+    ('{"custom_phrases": [{"find": "a b", "by": "c"}]}', r"custom_phrases\[0\] has an unknown key: by"),
+    ('{"custom_phrases": [{"find": 1}]}', r"custom_phrases\[0\].find must be a string"),
+    ('{"custom_phrases": [{"find": "a b", "match_case": 1}]}', r"custom_phrases\[0\].match_case must be true or false"),
+    ('{"custom_phrases": [{"replace": "a b"}]}', "a phrase needs the words to look for"),
+    ('{"custom_phrases": [{"find": " "}]}', "a phrase needs the words to look for"),
+    ('{"custom_phrases": [{"find": "a"}]}', "only one letter"),
+    ('{"custom_phrases": [{"find": "%s"}]}' % ("a b " * 101), "at most 400 characters"),
+    ('{"custom_phrases": [{"find": "a b", "replace": "c\\nd"}]}', "must be on one line"),
+    ('{"custom_phrases": [{"find": "a b"}, {"find": "A  B"}]}', "is in the list of phrases twice"),
+    ('{"custom_phrases": [{"find": "a b", "match_case": true}, {"find": "A B"}]}', "is in the list of phrases twice"),
 ]
 
 
