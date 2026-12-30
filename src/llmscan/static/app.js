@@ -1,11 +1,11 @@
 // Puts the page together: which part of it is open, its colours and its keys.
 
 import { $, complain, h, keyOf } from "./dom.js";
-import { ask, load, meta, store } from "./api.js";
-import { fillIn, placeMenu, startForm } from "./form.js";
+import { ask, load, meta, store, tab } from "./api.js";
+import { fillIn, lastFolder, loadRecent, placeMenu, startForm } from "./form.js";
 import { chooseAll, closeCurrent, editCurrent, isOpen, step, toggleCurrent } from "./results.js";
 import { exportAs, review } from "./review.js";
-import { startScan, stopScan } from "./scan.js";
+import { openFolder, startScan, stopScan } from "./scan.js";
 import { loadSettings, startSettings } from "./settings.js";
 import { info, knownTools, scan, setFilter } from "./state.js";
 
@@ -57,6 +57,14 @@ function showKnownTools() {
     tool.paths.length ? tool.paths.map((path) => h("code", {}, path)) : h("span", { className: "note" }, "Only its name in the text"))));
 }
 
+/** After an update, the scanner that is still running is not the one that was installed. */
+function showVersion() {
+  const running = meta("version"), installed = meta("installed"), older = installed.startsWith("{"); // before 2.3 it did not fill that in, and gave out new pages at once
+  $("outdated").hidden = running === installed;
+  $("outdated-text").textContent = `${older ? `The scanner that is running is version ${running}, which is older than this page, so parts of the page do not work.`
+    : `Version ${installed} is installed, but version ${running} is still running.`} Stop it with Ctrl C in its terminal, start it again and reload this page.`;
+}
+
 function onKey(event) {
   if (document.querySelector("dialog[open], :popover-open")) return;
   const typing = event.target.matches("input:not([type=checkbox], [type=radio]), textarea, select");
@@ -78,9 +86,10 @@ function onKey(event) {
 }
 
 showTheme();
+showVersion();
 placeFacets();
 placeMenu($("export-menu"), $("export-button"));
-startForm();
+startForm(openFolder);
 
 $("form").addEventListener("submit", (event) => {
   event.preventDefault();
@@ -102,13 +111,19 @@ addEventListener("projectchange", () => {
 });
 addEventListener("keydown", onKey);
 
-const [last] = store.get("recent", []);
-fillIn(meta("start") || last?.path || "", meta("start") ? "" : last?.exclude);
+const open = tab.get("open", ""); // the results that were here before the page was loaded again
+if (open) $("view-scan").dataset.state = "work";
 Object.assign(info, await ask("info").catch((error) => { complain(error); return {}; }));
+loadRecent();
+fillIn(meta("start") || lastFolder());
 $("browse").hidden = !info.browse;
+$("kept").hidden = !info.kept_in; // by a scanner that is older than this page, or without a home folder
+$("kept").querySelector("code").textContent = info.kept_in ?? "";
 $("tools-title").textContent = `${knownTools().length} tools and shared files it knows`;
 showKnownTools();
 startSettings();
 showPage();
+if (open && info.recent) openFolder(open, { stay: true });
+else $("view-scan").dataset.state = "start";
 if (!$("path").value) $("path").focus();
 document.documentElement.dataset.ready = "";

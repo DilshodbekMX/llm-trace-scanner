@@ -1,6 +1,6 @@
 // One result in its file, and what cleaning would do to it.
 
-import { $, amount, copyButton, fill, h, icon, iconButton, marked, nameOf, pathParts, plural, sentence } from "./dom.js";
+import { $, amount, complain, copyButton, fill, h, icon, iconButton, keep, marked, nameOf, pathParts, plainButton, plural, sentence } from "./dom.js";
 import { ask, load } from "./api.js";
 import { counted } from "./facets.js";
 import { FATES, cleanable, filtering, scan, setFilter, viewOf, wide } from "./state.js";
@@ -69,7 +69,15 @@ export async function showDetail(node, index, { tick, hide, edit, step, close })
   if (step) node.scrollTop = 0; // the last result may have been read to its end
 }
 
-const overall = h("div", { className: "overall" }), beside = h("div", { className: "chartbox" });
+/** What the scan was like. */
+export const summary = () => [scan.summary, scan.outdated && " Your own phrases or patterns have changed since then. ", scan.outdated && plainButton("Look for the new ones", () => {
+  location.hash = "phrases";
+  load("./phrases.js").then(({ lookNow }) => lookNow()).catch(complain);
+})].filter(Boolean);
+
+const newFate = (fate) => h("li", {}, h("button", { type: "button", "data-action": fate, "data-key": fate, onclick: () => setFilter({ view: viewOf({ action: fate === "replace" ? "strip" : fate }), picked: true }) },
+  h("i"), h("b"), h("span")));
+const overall = h("div", { className: "overall" }), beside = h("div", { className: "chartbox" }), fates = h("ul", { className: "key" });
 
 /** What the lists at the side let through, in a few numbers and charts, for as long as no result is open. */
 export function showSummary() {
@@ -77,18 +85,23 @@ export function showSummary() {
   const { move, strip, replace } = counted.all, clean = move + strip + replace;
   const found = Object.keys(FATES).map((fate) => [fate, counted.all[fate]]).filter(([, count]) => count);
   if (!overall.isConnected) $("detail").replaceChildren(overall, beside);
+  const items = keep("fates", found.map(([fate]) => fate), newFate);
+  found.forEach(([fate, count], i) => {
+    const [, number, words] = items[i].firstChild.children;
+    number.textContent = amount(count);
+    words.textContent = FATES[fate][count === 1 ? 0 : 1];
+  });
+  fill(fates, items);
   fill(overall, [
     h("h2", {}, nameOf(scan.root)),
-    scan.running ? null : h("p", { className: "note" }, scan.summary),
+    scan.running ? null : h("p", { className: "note" }, summary()),
     h("p", { className: "big" }, h("b", {}, amount(clean)), `${clean === 1 ? "trace" : "traces"} to clean${filtering() ? " with your filters" : ""}`),
     h("div", { className: "stack", ariaHidden: "true" }, found.map(([action, count]) => {
       const share = h("i", { "data-action": action });
       share.style.flex = `${count} 1 0`;
       return share;
     })),
-    h("ul", { className: "key" }, found.map(([action, count]) => h("li", {}, h("button", {
-      type: "button", "data-action": action, "data-key": action, onclick: () => setFilter({ view: viewOf({ action: action === "replace" ? "strip" : action }), picked: true }),
-    }, h("i"), h("b", {}, amount(count)), FATES[action][count === 1 ? 0 : 1])))),
+    fates,
     h("p", { className: "note" }, "Pick a result to see it in its file. ", h("kbd", {}, "↑"), " ", h("kbd", {}, "↓"), " go through them."),
   ].filter(Boolean));
   draw();
@@ -98,7 +111,8 @@ let charts = null;
 /** The charts are below the numbers, or above the list when there is no room beside it. */
 async function draw() {
   if (!wide.matches && !$("charts").open) return;
-  charts ??= await load("./charts.js").catch(() => ({ showCharts() {} })); // a scanner that has been running since an older version does not know them
+  charts ??= await load("./charts.js").catch(() => ({ showCharts: (where) => where.replaceChildren(noCharts) }));
   charts.showCharts(wide.matches ? beside : $("charts-here"));
 }
+const noCharts = h("p", { className: "note" }, "The charts could not be loaded. Start the scanner again in the terminal, then reload this page.");
 $("charts").addEventListener("toggle", draw);

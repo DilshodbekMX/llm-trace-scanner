@@ -24,6 +24,8 @@ export const scan = {
   findings: [], // in the order they were found, which is also how the server numbers them
   kept: new Set(), // numbers the user does not want to clean
   hidden: new Set(), // numbers the user marked as no trace
+  opening: false, // it is an earlier scan whose results are shown again
+  outdated: false, // the user's phrases have changed since
 };
 export const cleanable = (index) => scan.findings[index].action !== "report";
 
@@ -31,10 +33,25 @@ const NONE = "No extension", FOLDER = "Folders";
 /** The kind of a file by the end of its name, such as ".md". A number there is a version or a date. */
 export const typeOf = (path) => (path.endsWith("/") ? FOLDER : /[^/](\.(?=[\w+-]*[a-z])[\w+-]{1,12})$/i.exec(path)?.[1].toLowerCase() ?? NONE);
 
-export const filter = { view: "clean", picked: false, text: "", tool: null, folder: "", types: new Set(), phrase: null, sure: new Set(["high", "medium"]) };
+/** Which kinds of files are shown: only the named ones, or all others. A kind that a scan comes to later is one of the others. */
+export const EVERY_TYPE = { only: false, named: new Set() };
+export const showsType = (type) => filter.types.named.has(type) === filter.types.only;
 
+export const filter = {
+  view: "clean", picked: false, text: "", tool: null, types: EVERY_TYPE, phrase: null, sure: new Set(["high", "medium"]),
+  folder: "", here: false, // only what is right in that folder, and not in one of its folders
+};
+
+export const HERE = "./"; // stands for that among the folders
+/** The folder right below the chosen one that a path is in. */
+export function folderOf(path) {
+  const at = path.indexOf("/", filter.folder.length);
+  return at >= 0 && at < path.length - 1 ? path.slice(0, at + 1) : HERE;
+}
+
+export const narrowed = () => Boolean(filter.text || filter.tool || filter.folder || filter.here || filter.types !== EVERY_TYPE || filter.phrase);
 /** Whether something is left out that the scan has found, apart from what only names a tool. */
-export const filtering = () => Boolean(filter.text || filter.tool || filter.folder || filter.types.size || filter.phrase || !filter.sure.has("high") || !filter.sure.has("medium"));
+export const filtering = () => narrowed() || !filter.sure.has("high") || !filter.sure.has("medium");
 
 export const wide = matchMedia("(min-width: 84.01rem)"); // there is room for the open result and the charts beside the list
 
@@ -47,7 +64,8 @@ export function passes(finding) {
     tool: !filter.tool || finding.llm === filter.tool,
     phrase: !filter.phrase || finding.id === filter.phrase.id || Boolean(finding.covers?.includes(filter.phrase.id)),
     folder: finding.path.startsWith(filter.folder),
-    type: !filter.types.size || filter.types.has(typeOf(finding.path)),
+    here: !filter.here || folderOf(finding.path) === HERE,
+    type: filter.types === EVERY_TYPE || showsType(typeOf(finding.path)),
     sure: filter.sure.has(finding.confidence),
   };
 }

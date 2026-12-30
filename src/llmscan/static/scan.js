@@ -1,13 +1,14 @@
-// Running a scan and showing how far it is.
+// Running a scan and showing how far it is, or coming back to the results of an earlier one.
 
-import { $, amount, clock, complain, h, nameOf, pathParts, plainButton, plural, quiet, sentence } from "./dom.js";
-import { api, ask } from "./api.js";
-import { chosenPath, chosenTools, remember, showButton, skipped } from "./form.js";
-import { addFindings, mergeFindings, replaceFindings, resetResults, settle, showResults, totals } from "./results.js";
-import { filter, scan, setSure } from "./state.js";
+import { $, amount, clock, complain, date, h, nameOf, pathParts, plainButton, plural, quiet, sentence } from "./dom.js";
+import { api, ask, meta, tab } from "./api.js";
+import { chosenPath, chosenTools, fillIn, remember, rememberResults, showApplied, showButton, showOpening, skipped } from "./form.js";
+import { addFindings, mergeFindings, renderCounts, replaceFindings, resetResults, settle, showResults, totals } from "./results.js";
+import { filter, info, scan, setSure } from "./state.js";
 
-const progress = { started: 0, reading: 0, turn: 1, waiting: new Map() };
-const last = { path: "", stopped: false }; // the scan that the results are from
+const job = { id: "", away: null, started: 0, reading: 0 }; // what the scanner is doing now
+const last = { stopped: false, kept: false }; // the scan that the results are from
+const changes = { turn: 1, waiting: new Map() }; // of its results
 
 /** Go between the first page and the results. */
 function show(state) {
@@ -18,56 +19,8 @@ function show(state) {
   else change();
 }
 
-export async function startScan({ keepNotice = false } = {}) {
-  if (scan.running) return;
-  const path = chosenPath();
-  if (!path) return $("path").focus();
-  let end;
-  if (!keepNotice) quiet();
-  Object.assign(scan, {
-    id: crypto.randomUUID(), root: "", running: true, stopping: false, summary: "", ended: new Promise((resolve) => { end = resolve; }),
-    findings: [], kept: new Set(), hidden: new Set(),
-  });
-  Object.assign(progress, { started: Date.now(), reading: 0, turn: 1, waiting: new Map() });
-  location.hash = "scan";
-  $("none").hidden = true;
-  $("ticks").replaceChildren();
-  resetResults();
-  showProgress({ path: "", files_listed: 0, share: null, found: [] });
-  showButton();
-  const watch = setInterval(showClock, 1000);
-
-  let result = null;
-  try {
-    const response = await api("scan", { id: scan.id, path, tools: [...chosenTools], exclude: skipped() });
-    remember(path);
-    show("work");
-    $("progress").hidden = false;
-    for await (const message of messages(response.body)) {
-      if (message.type === "start") scan.root = message.root;
-      else if (message.type === "progress") {
-        addFindings(message.found);
-        showProgress(message);
-      } else if (message.type === "error") throw new Error(sentence(message.message));
-      else if (message.type === "done") result = message;
-    }
-    if (!result) throw new Error("The scan was cut off. Look in the terminal to see whether the scanner is still running.");
-  } catch (error) {
-    complain(error);
-    if (!scan.findings.length) show("start");
-  } finally {
-    clearInterval(watch);
-    scan.running = false;
-    $("progress").hidden = true;
-    if (result) showDone(path, result);
-    showButton();
-    settle();
-    end();
-  }
-}
-
 /** The messages of the scanner, one JSON object per line. */
-export async function* messages(body) {
+async function* messages(body) {
   const reader = body.pipeThrough(new TextDecoderStream()).getReader();
   let rest = "";
   for (;;) {
@@ -79,15 +32,122 @@ export async function* messages(body) {
   }
 }
 
+/** Ask the scanner for something that takes a while. What it says in the meantime is taken one by one, and its last message is the result. */
+export async function follow(name, body, take, signal) {
+  const response = await api(name, body, signal);
+  for await (const message of messages(response.body)) {
+    if (message.type === "error") throw new Error(sentence(message.message));
+    if (message.type === "done") return message;
+    take(message);
+  }
+  throw new Error("This was cut off. Look in the terminal to see whether the scanner is still running.");
+}
+
+/* One thing at a time */
+
+/** Do what fills the page with results, of a new scan or of the one that a folder is opened with. Until the scanner has accepted it, the page stays as it is. */
+async function run(opening, work) {
+  let end;
+  Object.assign(scan, { running: true, opening: opening !== "", stopping: false, ended: new Promise((resolve) => { end = resolve; }) });
+  Object.assign(job, { id: crypto.randomUUID(), away: new AbortController(), started: Date.now(), reading: 0 });
+  showOpening(opening);
+  showButton();
+  renderCounts();
+  const watch = setInterval(showClock, 1000);
+  try {
+    await work();
+  } catch (error) {
+    if (!job.away.signal.aborted) complain(error);
+    if (opening && scan.id === job.id) makeRoom("", "");
+    if (!scan.findings.length) show("start");
+  }
+  clearInterval(watch);
+  Object.assign(scan, { running: false, opening: false });
+  $("progress").hidden = true;
+  if (scan.summary) showOutcome();
+  showOpening("");
+  showButton();
+  showApplied();
+  settle();
+  end();
+}
+
+/** The results on the page make room for others. */
+function makeRoom(id, root) {
+  if (scan.id && info.recent) api("leave", { scan: scan.id }).catch(() => {}); // the scanner need not remember them either
+  Object.assign(scan, { id, root, summary: "", outdated: false, findings: [], kept: new Set(), hidden: new Set() });
+  Object.assign(changes, { turn: 1, waiting: new Map() });
+  tab.set("open", root);
+  $("none").hidden = true;
+  $("ticks").replaceChildren();
+  resetResults();
+  showOpening(scan.opening ? root : "");
+}
+
 export async function stopScan() {
   if (!scan.running || scan.stopping) return;
   scan.stopping = true;
   showButton();
-  try {
-    await api("stop", { scan: scan.id });
-  } catch (error) {
-    complain(error);
-  }
+  if (scan.opening) return job.away.abort();
+  await api("stop", { scan: job.id }).catch(complain);
+}
+
+export async function startScan({ keepNotice = false } = {}) {
+  if (scan.running) return;
+  const path = chosenPath();
+  if (!path) return $("path").focus();
+  if (!keepNotice) quiet();
+  location.hash = "scan";
+  await run("", async () => {
+    const result = await follow("scan", { id: job.id, path, tools: [...chosenTools], exclude: skipped() }, (message) => {
+      if (message.type === "start") {
+        makeRoom(job.id, message.root);
+        if (path === chosenPath() && path !== message.root) fillIn(message.root, { exclude: $("exclude").value });
+        remember(message.root);
+        showProgress({ path: "", files_listed: 0, share: null, found: [] });
+        $("progress").hidden = false;
+        show("work");
+      } else {
+        addFindings(message.found);
+        showProgress(message);
+      }
+    });
+    const { stopped, kept = !stopped } = result; // a scanner that is older than this page does not keep any
+    Object.assign(last, { stopped, kept });
+    scan.summary = `${stopped ? "Stopped before the end. " : ""}${told(result)}${kept || !info.recent ? "" : stopped ? " What the last full scan has found is still there, under Recent folders." : " This could not be kept for later. The terminal says why."}`;
+    if (kept) rememberResults(scan.root, { stopped, ...(info.recent && { when: job.started / 1000 }) });
+  });
+}
+
+/** Show what the last scan of a folder has found. No new scan is needed for that, only files that have changed since are read again. */
+export async function openFolder(path, { stay = false, keepNotice = false, again = false } = {}) {
+  if (!stay) location.hash = "scan";
+  if (!info.recent || (scan.root === path && (scan.running || (!last.stopped && !again)))) return fillIn(path); // a scanner that is older than this page does not keep any
+  if (scan.running) return;
+  if (!keepNotice) quiet();
+  await run(path, async () => {
+    const result = await follow("open", { id: job.id, path }, (message) => {
+      if (message.type === "start") {
+        makeRoom(job.id, message.root);
+        fillIn(message.root, { exclude: message.exclude.join(", "), tools: message.tools });
+        show("work");
+      } else if (message.type === "found") {
+        const first = scan.findings.length;
+        for (const at of message.hidden) scan.hidden.add(first + at);
+        addFindings(message.found);
+      } else {
+        showProgress(message);
+        $("progress").hidden = Date.now() - job.started < 500; // most of the time there is not much to read
+      }
+    }, job.away.signal);
+    if (result.nothing) return showNothing(path);
+    const { when, stopped, version, outdated } = result;
+    Object.assign(last, { stopped, kept: true });
+    scan.outdated = outdated;
+    scan.summary = `Scanned ${date(when * 1000)}. ${stopped ? "Stopped before the end. " : ""}${told(result)} To find what is new since then, scan again.${
+      version === meta("version") ? "" : ` That was version ${version} of the scanner, and this one is ${meta("version")}.`}`;
+    rememberResults(scan.root, { stopped, when });
+  });
 }
 
 /* Progress */
@@ -99,7 +159,7 @@ function megabytes(done, total) {
 }
 
 function remaining(share) {
-  const spent = (Date.now() - progress.reading) / 1000;
+  const spent = (Date.now() - job.reading) / 1000;
   if (share < 0.02 || spent < 2) return "";
   const left = (spent * (1 - share)) / share;
   if (left < 5) return ", a few seconds left";
@@ -107,27 +167,26 @@ function remaining(share) {
   return `, about ${plural(Math.round(left / 60) || 1, "minute")} left`;
 }
 
-const showClock = () => { $("numbers").lastElementChild.textContent = clock((Date.now() - progress.started) / 1000); };
+const showClock = () => { $("numbers").lastElementChild.textContent = clock((Date.now() - job.started) / 1000); };
 
 function showProgress({ path, share, found, ...p }) {
-  const reading = share !== null;
-  if (reading && !progress.reading) progress.reading = Date.now();
-  progress.share = share;
+  const reading = share !== null, what = scan.opening ? "files that have changed" : "files";
+  if (reading && !job.reading) job.reading = Date.now();
   $("percent").textContent = reading ? `${Math.floor(share * 100)}%` : "";
-  $("phase").textContent = reading ? `Reading files${remaining(share)}` : "Listing files";
+  $("phase").textContent = reading ? `Reading ${what}${remaining(share)}` : `Listing ${what}`;
   if (reading) $("bar").value = share;
   else $("bar").removeAttribute("value");
   if (reading && found.length) addTick(share, found.length);
   const { clean, sentences, reported } = totals();
   $("numbers").replaceChildren(...[
     reading ? `${amount(p.files_done)} of ${plural(p.files_listed, "file")}` : `${plural(p.files_listed, "file")} so far`,
-    reading && megabytes(p.bytes_done, p.bytes_total), plural(clean + sentences + reported, "trace"), "",
+    reading && megabytes(p.bytes_done, p.bytes_total), !scan.opening && plural(clean + sentences + reported, "trace"), "",
   ].filter((part) => part !== false).map((part) => h("span", {}, part)));
   showClock();
   const [folder, file] = pathParts(path);
   $("now-folder").textContent = folder.textContent;
   $("now-file").textContent = file.textContent;
-  document.title = `${reading ? `${Math.floor(share * 100)}%` : "Listing"} - ${nameOf(scan.root || chosenPath())}`;
+  document.title = `${reading ? `${Math.floor(share * 100)}%` : "Listing"} - ${nameOf(scan.root)}`;
 }
 
 /** Mark the place in the bar where traces turned up. */
@@ -146,18 +205,12 @@ function addTick(share, count) {
 
 /* The end */
 
-function showDone(path, result) {
-  const spent = result.elapsed < 0.1 ? "less than 0.1 s" : result.elapsed < 60 ? `${result.elapsed.toFixed(1)} s` : clock(result.elapsed);
-  const parts = [`Checked ${plural(result.files_scanned, "file")} in ${spent}`];
-  const left = Object.entries(result.skipped).map(([why, count]) => `${plural(count, "file")} (${why})`);
-  const folders = Object.keys(result.skipped_dirs).sort();
-  if (folders.length) left.push(`folders named ${folders.join(", ")}`);
-  if (left.length) parts.push(`skipped ${left.join(", ")}`);
-  if (result.suppressed) parts.push(`${amount(result.suppressed)} hidden by .llmscanignore`);
-  const many = (result.too_many ?? []).map((what) => ` ${what} is in more than 10,000 places, and the others are not listed.`);
-  scan.summary = `${result.stopped ? "Stopped before the end. " : ""}${parts.join(", ")}.${many.join("")}`;
-  Object.assign(last, { path, stopped: result.stopped });
-  showOutcome();
+/** What a scan has done. */
+function told({ elapsed, files_scanned: files, skipped: left, skipped_dirs: dirs, suppressed, too_many: tooMany = [] }) {
+  const spent = elapsed < 0.1 ? "less than 0.1 s" : elapsed < 60 ? `${elapsed.toFixed(1)} s` : clock(elapsed), folders = Object.keys(dirs).sort();
+  const passedOver = [...Object.entries(left).map(([why, count]) => `${plural(count, "file")} (${why})`), ...(folders.length ? [`folders named ${folders.join(", ")}`] : [])];
+  return [`Checked ${plural(files, "file")} in ${spent}`, passedOver.length && `skipped ${passedOver.join(", ")}`, suppressed && `${amount(suppressed)} hidden by .llmscanignore`]
+    .filter(Boolean).join(", ") + [".", ...tooMany.map((what) => ` ${what} is in more than 10,000 places, and the others are not listed.`)].join("");
 }
 
 /** Some files have changed. Look at them again, but not at everything else, which can take long. */
@@ -171,26 +224,38 @@ export const takeFindings = (result) => inTurn(result.turn, () => mergeFindings(
 
 /** The scanner numbers its changes to the results, and they have to be made here in the same order. */
 function inTurn(turn, change) {
-  progress.waiting.set(turn ?? progress.turn, change); // versions before 2.2 have no numbers
-  while (progress.waiting.has(progress.turn)) {
-    progress.waiting.get(progress.turn)();
-    progress.waiting.delete(progress.turn++);
+  changes.waiting.set(turn ?? changes.turn, change); // versions before 2.2 have no numbers
+  while (changes.waiting.has(changes.turn)) {
+    changes.waiting.get(changes.turn)();
+    changes.waiting.delete(changes.turn++);
   }
   showOutcome();
 }
 
 /** Say so when nothing was found or nothing is left. */
 function showOutcome() {
-  const { clean, sentences, reported, names } = totals(), { path, stopped } = last;
-  if (!stopped) remember(path, { clean, sentences, reported });
+  const { clean, sentences, reported, names } = totals();
+  if (last.kept) rememberResults(scan.root, { clean, sentences, reported });
   const found = clean + sentences + reported > 0 || (names > 0 && filter.sure.has("low"));
   $("none").hidden = found;
   showResults(found);
-  if (found) return;
-  const [title, text] = $("none").querySelectorAll("h1, p");
-  $("none").classList.toggle("partial", stopped);
-  $("none").querySelector("use").setAttribute("href", stopped ? "#i-about" : "#i-check");
-  title.textContent = stopped ? "No AI traces so far" : `No AI traces in ${nameOf(scan.root)}`;
-  text.replaceChildren(scan.summary, ...(names ? [` ${plural(names, "place")} only ${names === 1 ? "names" : "name"} an AI tool or model, which proves nothing on its own. `,
+  if (!found) showNone(last.stopped ? "No AI traces so far" : `No AI traces in ${nameOf(scan.root)}`, last.stopped, scan.summary, ...(names ? [` ${plural(names, "place")} only ${names === 1 ? "names" : "name"} an AI tool or model, which proves nothing on its own. `,
     plainButton(names === 1 ? "Show it" : "Show them", () => { $("none").hidden = true; showResults(true); setSure("low", true); })] : []));
+}
+
+function showNone(title, open, ...content) {
+  const [heading, text] = $("none").querySelectorAll("h1, p");
+  $("none").hidden = false;
+  $("none").classList.toggle("partial", open);
+  $("none").querySelector("use").setAttribute("href", open ? "#i-about" : "#i-check");
+  heading.textContent = title;
+  text.replaceChildren(...content);
+}
+
+/** A folder that was scanned before the scanner kept anything, or so long ago that others have taken its place. */
+function showNothing(path) {
+  makeRoom("", "");
+  fillIn(path);
+  show("work");
+  showNone(`The last scan of ${nameOf(path)} was not kept`, true, "Scan it once more. From then on, its results open right away. ", plainButton("Scan now", () => startScan()));
 }

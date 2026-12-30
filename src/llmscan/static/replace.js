@@ -1,12 +1,12 @@
 // Replacing words in many files at once, after a look at what would change.
 
 import { $, amount, complain, h, icon, notice, plural, sentence, split } from "./dom.js";
-import { api, ask } from "./api.js";
+import { ask } from "./api.js";
 import { codeLines } from "./detail.js";
 import { filePaths, openFinding } from "./results.js";
 import { editedFile, fileList, lookAgain, part, reasons, restore } from "./review.js";
-import { messages } from "./scan.js";
-import { filter, scan } from "./state.js";
+import { follow } from "./scan.js";
+import { narrowed, scan } from "./state.js";
 
 const PAUSE = 400; // ms without a key until the files are looked through
 const OPEN = 10; // files whose changes are shown at once
@@ -23,7 +23,7 @@ export function openReplace() {
   const all = filePaths(false).length, listed = filePaths(true).length;
   words.value = (match && split(match, highlight ?? [0, Infinity])[1].trim()) || $("search").value.trim() || words.value; // without the sign of the comment
   where.replaceChildren(h("option", { value: "all" }, `All ${plural(all, "file")} with results`), h("option", { value: "list" }, `The ${plural(listed, "file")} that ${listed === 1 ? "matches" : "match"} the filters`));
-  where.value = filter.text || filter.tool || filter.folder || filter.types.size || filter.phrase ? "list" : "all";
+  where.value = narrowed() ? "list" : "all";
   where.parentElement.hidden = all === listed;
   [files, ticks, known] = [[], new Map(), null];
   dialog.showModal();
@@ -34,15 +34,7 @@ export function openReplace() {
 const request = (paths) => ({ scan: scan.id, paths, words: words.value, by: by.value, exact: exact.checked });
 
 /** Send one request to look for the words, and tell how far it is. */
-async function search(paths, signal, progress = () => {}) {
-  const response = await api("find", request(paths), signal);
-  for await (const message of messages(response.body)) {
-    if (message.type === "progress") progress(message.done);
-    else if (message.type === "error") throw new Error(sentence(message.message));
-    else if (message.type === "done") return message;
-  }
-  throw new Error("The search was cut off. Look in the terminal to see whether the scanner is still running.");
-}
+const search = (paths, signal, progress = () => {}) => follow("find", request(paths), ({ done }) => progress(done), signal);
 
 async function look() {
   clearTimeout(timer);

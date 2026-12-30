@@ -31,17 +31,19 @@ export async function load(module) {
   }
 }
 
-export const store = {
+const remembering = (place) => ({
   get(key, fallback) {
     try {
-      return JSON.parse(localStorage.getItem(`llmscan.${key}`)) ?? fallback;
+      return JSON.parse(place().getItem(`llmscan.${key}`)) ?? fallback;
     } catch {
       return fallback;
     }
   },
   set(key, value) {
     try {
-      localStorage.setItem(`llmscan.${key}`, JSON.stringify(value));
+      place().setItem(`llmscan.${key}`, JSON.stringify(value));
     } catch { /* private window: nothing is remembered */ }
   },
-};
+});
+export const store = remembering(() => localStorage);
+export const tab = remembering(() => sessionStorage); // only until this tab is closed, also when it is loaded again

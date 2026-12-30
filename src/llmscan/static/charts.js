@@ -1,8 +1,8 @@
 // The results as pictures: which tools, where, in which kinds of files, and how sure that is. A click does what it does in the lists at the side.
 
-import { amount, fill, h, iconButton } from "./dom.js";
-import { LEVELS, counted, none, oneUp, pick, ranking } from "./facets.js";
-import { FATES, filter, label, scan } from "./state.js";
+import { amount, fill, h, iconButton, keep } from "./dom.js";
+import { LEVELS, counted, folderLine, none, oneUp, pick, ranking } from "./facets.js";
+import { EVERY_TYPE, FATES, HERE, filter, label, scan, showsType } from "./state.js";
 
 const SLICES = 5; // more colours than that are hard to tell apart
 const OTHERS = "others";
@@ -14,16 +14,6 @@ const percent = (part, whole) => {
   const exact = (part / whole) * 100;
   return part && exact < 0.5 ? "<1%" : part < whole && exact >= 99.5 ? ">99%" : `${Math.round(exact)}%`;
 };
-
-/* The same nodes stay for as long as there is something to show in them, so that bars grow while a scan runs */
-
-const kept = new Map();
-function keep(id, keys, make) {
-  const before = kept.get(id) ?? new Map();
-  const now = new Map(keys.map((key) => [key, before.get(key) ?? make(key)]));
-  kept.set(id, now);
-  return [...now.values()];
-}
 
 /* Bars */
 
@@ -109,7 +99,7 @@ function slicesOf(all) {
 }
 
 function drawPie() {
-  const { rows, rest, more } = ranking("tools", "chart-tools", SLICES), all = [...rows, ...rest];
+  const { rows, rest, more } = ranking("tools", pie, SLICES, false), all = [...rows, ...rest];
   const { slices, others } = slicesOf(all);
   const whole = all.reduce((sum, [, sums]) => sum + sums.all, 0);
   colour(slices.slice(0, SLICES).map(([tool]) => tool));
@@ -228,9 +218,10 @@ export function showCharts(where) {
 
   fill(charts.folders.title, filter.folder ? [iconButton("left", "One folder up", oneUp, { "data-key": "up" }), h("span", {}, "Results in ", h("span", { className: "mono" }, filter.folder))] : ["Results by folder"]);
   if (filter.folder) charts.folders.part.hidden = false; // the way back is here
-  bars("folders", ranking("folders", "chart-folders"), (folder) => ({ text: folder.slice(filter.folder.length), mono: true }));
-  bars("types", ranking("types", "chart-types"), (type) => ({ text: type, mono: type[0] === ".", on: filter.types.has(type) }));
-  charts.types.content.classList.toggle("some", filter.types.size > 0);
+  bars("folders", ranking("folders", charts.folders.content, undefined, false), (folder) => ({ ...folderLine(folder), name: folderLine(folder).title, mono: folder !== HERE }));
+  charts.folders.content.classList.toggle("some", filter.here);
+  bars("types", ranking("types", charts.types.content, undefined, false), (type) => ({ text: type, mono: type[0] === ".", on: filter.types !== EVERY_TYPE && showsType(type) }));
+  charts.types.content.classList.toggle("some", filter.types !== EVERY_TYPE);
   bars("sure", { rows: [...counted.sure] }, (level) => ({ text: LEVELS[level], name: LEVELS[level], on: filter.sure.has(level) }));
   charts.sure.content.classList.add("some");
 

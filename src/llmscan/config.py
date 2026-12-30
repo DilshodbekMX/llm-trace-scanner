@@ -146,6 +146,18 @@ def parse(data: Any) -> Config:
     )
 
 
+def written(rules: Iterable[TextRule]) -> dict:
+    """The user's phrases and patterns in the words of the settings file, which parse turns into the same rules again."""
+    words, patterns = [], []
+    for rule in rules:
+        if isinstance(rule, Phrase):
+            words.append({"find": rule.words, "replace": rule.by, "match_case": rule.exact})
+        else:
+            patterns.append({"id": rule.id, "llm": rule.tool, "regex": rule.regex.pattern, "description": rule.description,
+                             "confidence": rule.confidence, "action": rule.action})
+    return {"custom_phrases": words, "custom_patterns": patterns}
+
+
 def read_raw(root: Path) -> Optional[dict]:
     """The settings file as written, or None when the project has none."""
     path = root / CONFIG_NAME

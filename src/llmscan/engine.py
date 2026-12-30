@@ -360,9 +360,16 @@ class _Scan:
                 if os.path.splitext(rel)[1].lower() in BINARY:
                     self.result.skipped["binary"] += 1
                 else:
-                    self.queue.append((rel, 1))
+                    self.queue.append((rel, self.size_of(rel)))
         for folder, (rule, inside) in folders.items():
             self.add_path(folder + "/", rule, len(inside), inside[0])
+
+    def size_of(self, rel: str) -> int:
+        """For the progress only. The file may be another one than in git, or not there at all."""
+        try:
+            return os.path.getsize(os.path.join(self.root, rel))
+        except OSError:
+            return 1
 
     def check_name(self, rel: str, rule: Optional[PathRule]) -> bool:
         """Report a file for its name. True when the whole file is a trace, so there is no need to read it."""

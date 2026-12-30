@@ -28,12 +28,14 @@ python3 app.py
 
 The page opens at `http://127.0.0.1:8577`, or at the next free port. Enter the folder of your project and press **Scan**. Results appear while the scan runs, and <kbd>Esc</kbd> stops it and keeps what was found. Pick a result, or go through them with <kbd>↑</kbd> and <kbd>↓</kbd>, to see it in its file together with what cleaning would change there.
 
-The lists on the left and the charts on the right show which tools, folders and file types the results come from, and how certain they are. A click on any of them leaves only those results in the list. <kbd>Ctrl</kbd> adds another file type.
+The lists on the left and the charts on the right show which tools, folders and file types the results come from, and how certain they are. Click a tool, a folder or a bar to see only its results. The file types have checkboxes: untick what you do not want to see, or press **Only** next to a type to keep just that one.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/charts-dark.webp">
   <img src="assets/charts-light.webp" width="640" alt="The charts of a sample project: a round one for the tools, and bars for folders, file types and confidence, which are split by what cleaning does">
 </picture>
+
+The results are still there when you come back. Reload the page or click a folder under **Recent folders**, and it shows what the last scan has found, without another one. Files that have changed since are read again, but new files are only found when you scan again.
 
 **In the terminal**, install it from this folder (it is not published on PyPI):
 
@@ -278,7 +280,7 @@ The SARIF output is valid against the official 2.1.0 schema, but this workflow h
 - Its own source folder is skipped when it lies inside the project you scan, because it is full of examples.
 - It is tested on Linux with Python 3.9 to 3.13. macOS and Windows have not been tried.
 
-The page is only for you: the server listens on `127.0.0.1`, answers only its own page, and sends nothing anywhere.
+The page is only for you: the server listens on `127.0.0.1`, answers only its own page, and sends nothing anywhere. It keeps the results of the last eight folders in your cache folder, which is `~/.cache/llm-trace-scanner` on Linux, and other users cannot read them. The × next to a folder under **Recent folders** deletes them. The command keeps nothing.
 
 Some places expect you to say that you used AI, for example journals, courses and some open source projects. Check their rules before you remove such a note.
 
@@ -298,6 +300,7 @@ python3 -m unittest
 | `cleaner.py` | Backup, cleaning and undo |
 | `editing.py` | Editing a file on the page, and replacing words in many |
 | `cli.py`, `server.py`, `static/` | The command and the page |
+| `saved.py` | The results of the last scans, for the page |
 | `config.py`, `gitignore.py`, `git.py`, `report.py` | Settings, ignore rules, changed files, output formats |
 
 To add a tool, add a `Tool(...)` line in `rules.py` with its name and its files. The wordings work for every tool, and the tests check the new one with all 210 of them.

@@ -20,16 +20,17 @@ import threading
 import time
 import traceback
 import webbrowser
-from collections import OrderedDict
-from dataclasses import dataclass, field, replace
+from collections import Counter, OrderedDict
+from dataclasses import dataclass, field, fields, replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from itertools import groupby
 from pathlib import Path
 from typing import Any, Callable, Iterable, Optional
 
-from llmscan import __version__, cleaner, config, editing, engine, examples, report
+from llmscan import __version__, cleaner, config, editing, engine, examples, report, saved
 from llmscan.matcher import decode
-from llmscan.rules import FILENAME_RULES, MOVE, PATH_RULES, RULE_IDS, SEVERITY, STRIP, SUGGEST, TEXT_RULES, TOOLS, Phrase, TextRule, phrase
+from llmscan.rules import (FILENAME_RULES, LOW, MOVE, PATH_RULES, REPORT, RULE_IDS, SEVERITY, STRIP, SUGGEST, TEXT_RULES, TOOLS,
+                           Phrase, TextRule, phrase)
 
 PORT = 8577
 STATIC = Path(__file__).parent / "static"
@@ -51,10 +52,30 @@ SHOWN_FILES = 100  # when words are replaced in more files, the page asks for th
 AROUND = 6  # lines before and after a finding
 FIRST_LINES = 40  # of a file that is a trace as a whole, or that is named after a tool
 LONG_LINE = 400  # characters; of longer lines the page gets what surrounds the part that matters
+AT_ONCE = 5000  # findings in one message, when the results of an earlier scan are sent
+VIEWS = {MOVE: "clean", STRIP: "clean", SUGGEST: "sentences", REPORT: "reported"}  # where the page lists them
+TOTALS = [f.name for f in fields(engine.ScanResult) if f.name not in ("root", "findings", "read")]
 
 
 class BadRequest(ValueError):
     pass
+
+
+class Stopped(Exception):
+    """The user did not want to wait for it."""
+
+
+def _stamp(root: Path, rel: str) -> Optional[list[int]]:
+    """What is different after someone has written to a file. None when it is not there, and nothing to compare for a folder."""
+    try:
+        got = os.lstat(cleaner.locate(root, rel))
+    except (OSError, cleaner.CleanError):
+        return None
+    return [] if rel.endswith("/") else [got.st_mtime_ns, got.st_ctime_ns, got.st_size]
+
+
+def _in_order(findings: Iterable[engine.Finding]) -> list[engine.Finding]:
+    return sorted(findings, key=lambda f: (f.path, f.line or 0, f.column or 0))
 
 
 def _told(finding: engine.Finding) -> dict:
@@ -67,6 +88,8 @@ def _told(finding: engine.Finding) -> dict:
 class Scan:
     root: Path
     options: engine.Options
+    asked: dict[str, list[str]] = field(default_factory=dict)  # which tools to look for and what to skip, as the user entered it
+    began: float = field(default_factory=time.time)
     stop: threading.Event = field(default_factory=threading.Event)  # for the scan, and later for a look
     findings: list[engine.Finding] = field(default_factory=list)  # what the page has been told so far
     result: Optional[engine.ScanResult] = None  # set when the scan is over
@@ -76,21 +99,84 @@ class Scan:
     looking: threading.Lock = field(default_factory=threading.Lock)
     renewed: set[str] = field(default_factory=set)  # files that were looked at again since the last look began
     turn: int = 0  # how often the results have changed, because the page has to follow in the same order
+    stamps: dict[str, Optional[list[int]]] = field(default_factory=dict)  # of the files that have or had a result, when they were read
+    over: threading.Event = field(default_factory=threading.Event)  # set when the scan is
+    kept: bool = True  # whether the results are kept for the next time
+    version: str = __version__  # of the scanner that has scanned
+
+    @classmethod
+    def start(cls, root: Path, tools: list[str], exclude: list[str], **more: Any) -> "Scan":
+        return cls(root, engine.options_for(root, tools=tools, exclude=exclude), {"tools": tools, "exclude": exclude}, **more)
+
+    @classmethod
+    def reopened(cls, root: Path) -> Optional["Scan"]:
+        """The last scan of a folder, the way its results were kept."""
+        found = saved.load(root)
+        if found is None:
+            return None
+        head, rest, findings = found
+        scan = cls.start(root, head["tools"], head["exclude"], began=head["when"], version=head["version"], findings=findings,
+                         gone=set(rest["gone"]), stamps=rest["stamps"], known=config.parse(rest["rules"]).custom_rules)
+        scan.result = engine.ScanResult(str(root), _in_order(finding for _, finding in scan.there()), **rest["totals"])
+        scan.over.set()
+        return scan
+
+    def keep(self) -> bool:
+        """Write the results down, so that the page can show them again when the user comes back to this folder."""
+        if not self.kept:
+            return False
+        try:
+            accepted = self.options_now().baseline
+            sums = Counter(VIEWS[f.action] for _, f in self.there() if f.confidence != LOW and not accepted.covers(f.path, f.id))
+            saved.save(self.root, {
+                "when": self.began, "version": self.version, "stopped": self.result.stopped, **self.asked, **{view: sums[view] for view in VIEWS.values()},
+            }, {
+                "totals": {name: getattr(self.result, name) for name in TOTALS}, "rules": config.written(self.known),
+                "gone": sorted(self.gone), "stamps": self.stamps,
+            }, self.findings)
+        except (OSError, config.ConfigError) as e:
+            print(f"The results of this scan are not kept for later: {e}", file=sys.stderr)
+            return False
+        return True
+
+    def catch_up(self, tell: Callable[..., None]) -> bool:
+        """Look again at the files that have changed since they were read, and number the results from the first file to the last."""
+        changed = [rel for rel, stamp in self.stamps.items() if _stamp(self.root, rel) != stamp]
+        if changed:
+            self.again(changed, on_progress=lambda data: tell("progress", **{**data, "found": []}), cancelled=self.stop.is_set)
+        first = {path: number for number, path in enumerate(dict.fromkeys(finding.path for finding in self.findings))}
+        there = sorted((finding for _, finding in self.there()), key=lambda f: (first[f.path], f.line or 0, f.column or 0))
+        gone = [self.findings[index] for index in sorted(self.gone)]  # one of them may come back when the user undoes a change
+        self.findings, self.gone, self.turn = there + gone, set(range(len(there), len(there) + len(gone))), 0
+        return bool(changed)
 
     def options_now(self) -> engine.Options:
         """The options of the scan, with what the user has hidden since."""
         return replace(self.options, baseline=config.Baseline.load(self.root))
 
-    def again(self, paths: list[str]) -> dict:
+    def add(self, findings: list[engine.Finding]) -> None:
+        """What the scan has just found."""
+        self.findings += findings
+        self.stamps.update({finding.path: _stamp(self.root, finding.path) for finding in findings})
+
+    def there(self) -> list[tuple[int, engine.Finding]]:
+        """The results that have not been edited away, with their numbers."""
+        return [(index, finding) for index, finding in enumerate(self.findings) if index not in self.gone]
+
+    def again(self, paths: list[str], **watch: Any) -> dict:
         """Look at some files again after a change. What is found in one takes the numbers of its earlier results."""
         self.renewed.update(paths)
+        stamps = {rel: _stamp(self.root, rel) for rel in paths}
         old: dict[str, list[int]] = {rel: [] for rel in paths}
         for index, finding in enumerate(self.findings):
             if finding.path in old:
                 old[finding.path].append(index)
         there = [rel for rel in old if os.path.lexists(cleaner.locate(self.root, rel))]
         new: dict[str, list[engine.Finding]] = {rel: [self.findings[i] for i in old[rel]] for rel in there if rel.endswith("/")}
-        for finding in engine.scan(self.root, self.options_now(), files=[rel for rel in there if not rel.endswith("/")]).findings:
+        result = engine.scan(self.root, self.options_now(), files=[rel for rel in there if not rel.endswith("/")], **watch)
+        if result.stopped:
+            raise Stopped
+        for finding in result.findings:
             new.setdefault(finding.path, []).append(finding)
         found, gone = [], []
         for rel, numbers in old.items():
@@ -101,12 +187,12 @@ class Scan:
                 found.append({"index": index, "finding": _told(finding)})
             gone += numbers[len(now):]
         self.gone = self.gone.difference(*old.values()).union(gone)
+        self.stamps.update(stamps)
         return {"found": found, "gone": gone, "turn": self._put_in_order({**{rel: [] for rel in old}, **new})}
 
     def _put_in_order(self, new: dict[str, list[engine.Finding]]) -> int:
         """Replace the results for these files in what is exported. Returns the number of this change."""
-        self.result.findings = sorted([f for f in self.result.findings if f.path not in new] + [f for now in new.values() for f in now],
-                                      key=lambda f: (f.path, f.line or 0, f.column or 0))
+        self.result.findings = _in_order([f for f in self.result.findings if f.path not in new] + [f for now in new.values() for f in now])
         self.turn += 1
         return self.turn
 
@@ -122,10 +208,12 @@ class Scan:
         self.options = replace(self.options, custom_rules=rules, severity=cfg.severity)
         self.renewed.clear()
         options, seen, places = self.options_now(), set(), 0
+        stamps: dict[str, Optional[list[int]]] = {}
 
         def run(files: Optional[list[str]] = None) -> engine.ScanResult:
             def progress(data: dict) -> None:
                 nonlocal places
+                stamps.update({finding.path: _stamp(self.root, finding.path) for finding in data["found"]})
                 places += sum(f.path not in seen and not own.isdisjoint((f.id, *f.covers)) for f in data["found"])
                 tell("progress", with_results=files is not None, places=places,
                      **{key: data[key] for key in ("path", "share", "files_done", "files_listed", "elapsed")})
@@ -140,9 +228,10 @@ class Scan:
             for finding in findings:
                 if finding.path in now:
                     now[finding.path].append(finding)
+            self.stamps.update({rel: stamps[rel] if rel in stamps else _stamp(self.root, rel) for rel in now})
             return self._take(now)
 
-        there = [f for i, f in enumerate(self.findings) if i not in self.gone and not f.path.endswith("/")]
+        there = [finding for _, finding in self.there() if not finding.path.endswith("/")]
         first = run(sorted({f.path for f in there}))
         others = {f.path for f in there if ids.intersection((f.id, *f.covers)) or f.yours in put_in} - first.read
         in_others = engine.scan(self.root, options, files=sorted(others)).findings
@@ -387,6 +476,14 @@ def _context(scan: Scan, finding: engine.Finding) -> dict:
     return {**_pointed_out(finding, lines, parts), "refused": refused, "locked": editing.locked(path), **name}
 
 
+def _installed() -> str:
+    """The version on the disk, which is another one when the scanner was updated while it was running."""
+    try:
+        return re.findall(r'^__version__ = "(.+)"', Path(__file__).with_name("__init__.py").read_text(encoding="utf-8"), re.M)[0]
+    except (OSError, IndexError):
+        return __version__
+
+
 class Handler(BaseHTTPRequestHandler):
     server: "Server"
     server_version = "llm-trace-scanner"
@@ -421,13 +518,12 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self) -> None:
         if not self._trusted():
             return self._error(403, "open this page at the address shown in the terminal")
-        found = FILES.get(self.path.split("?", 1)[0])
+        found = self.server.files.get(self.path.split("?", 1)[0])
         if not found:
             return self._error(404, "not found")
-        path, kind = found
-        content = path.read_bytes()
+        content, kind = found
         if kind == "text/html":
-            for key, value in (("TOKEN", self.server.token), ("START", self.server.start), ("VERSION", __version__)):
+            for key, value in (("TOKEN", self.server.token), ("START", self.server.start), ("VERSION", __version__), ("INSTALLED", _installed())):
                 content = content.replace(f"{{{{{key}}}}}".encode(), html.escape(value).encode())
         self._send(200, content, kind, {"Cache-Control": "max-age=86400"} if kind.startswith("font/") else None)
 
@@ -462,7 +558,7 @@ class Handler(BaseHTTPRequestHandler):
     def _scan_of(self, body: dict, finished: bool = True) -> Scan:
         scan = self.server.scans.get(_get(body, "scan", str))
         if scan is None:
-            raise BadRequest("this scan is no longer available, scan again")
+            raise BadRequest("the scanner has these results no longer in memory, open the folder again")
         if finished and scan.result is None:
             raise BadRequest("the scan is still running")
         return scan
@@ -515,6 +611,7 @@ class Handler(BaseHTTPRequestHandler):
             "rules": sorted(RULE_IDS), "severities": SEVERITY, "skipped": sorted(engine.SKIP_DIRS),
             "phrases": [group._asdict() for group in examples.GROUPS],
             "browse": _dialog("") is not None,
+            "recent": saved.recent(), "kept_in": saved.where(),
         })
 
     def api_folders(self, body: dict) -> None:
@@ -530,24 +627,80 @@ class Handler(BaseHTTPRequestHandler):
 
     def api_scan(self, body: dict) -> None:
         root = _folder(body)
-        scan = Scan(root, engine.options_for(root, tools=_strings(body, "tools"), exclude=_strings(body, "exclude")))
+        scan = Scan.start(root, _strings(body, "tools"), _strings(body, "exclude"))
         self.server.remember(_get(body, "id", str), scan)
 
         def work(send: Callable[..., None]) -> None:
             tell = self._teller(send, scan)
 
             def progress(data: dict) -> None:
-                scan.findings += data["found"]
+                scan.add(data["found"])
                 tell("progress", **{**data, "found": [_told(f) for f in data["found"]]})
 
-            tell("start", root=str(root))
-            scan.result = engine.scan(root, scan.options, on_progress=progress, cancelled=scan.stop.is_set)
-            scan.known = () if scan.result.stopped else scan.options.custom_rules
-            totals = scan.result.to_dict()
-            del totals["findings"]  # the page already has them
-            tell("done", **totals)
+            try:
+                tell("start", root=str(root))
+                scan.result = engine.scan(root, scan.options, on_progress=progress, cancelled=scan.stop.is_set)
+                scan.known = () if scan.result.stopped else scan.options.custom_rules
+                before = saved.head_of(root) if scan.result.stopped else None
+                scan.kept = before is None or before["stopped"]  # one that went to its end is worth more
+                with self.server.changing:
+                    kept = scan.keep()
+            finally:
+                scan.over.set()
+            tell("done", kept=kept, **self._totals(scan))
 
         self._stream(work)
+
+    @staticmethod
+    def _totals(scan: Scan) -> dict:
+        totals = scan.result.to_dict()
+        del totals["findings"]  # the page already has them
+        return totals
+
+    def api_open(self, body: dict) -> None:
+        """Show the results of the last scan of a folder again. Only files that have changed since are read once more."""
+        root = _folder(body)
+        for other in list(self.server.scans.values()):
+            if other.root == root:
+                other.over.wait(1)  # when the page was reloaded during a scan, it is about to end
+        scan = Scan.reopened(root)
+        if scan is None:
+            return self._stream(lambda send: send("done", nothing=True))
+        self.server.remember(_get(body, "id", str), scan)
+
+        def work(send: Callable[..., None]) -> None:
+            tell = self._teller(send, scan)
+            tell("start", root=str(root), **scan.asked)
+            with self.server.changing:
+                try:
+                    changed = scan.catch_up(tell)
+                except Stopped:
+                    return
+                if changed:
+                    scan.keep()
+                else:
+                    saved.touch(root)
+            accepted, there = scan.options_now().baseline, [finding for _, finding in scan.there()]
+            for at in range(0, len(there), AT_ONCE):
+                part = there[at:at + AT_ONCE]
+                tell("found", found=[_told(f) for f in part], hidden=[at + i for i, f in enumerate(part) if accepted.covers(f.path, f.id)])
+            tell("done", when=scan.began, version=scan.version, outdated=scan.known != scan.options.custom_rules, **self._totals(scan))
+
+        self._stream(work)
+
+    def api_leave(self, body: dict) -> None:
+        """The page shows something else now."""
+        self.server.leave(_get(body, "scan", str))
+        self._json({})
+
+    def api_drop(self, body: dict) -> None:
+        """Delete what is kept of a folder, which may not be there any more."""
+        root = Path(_get(body, "path", str))
+        with self.server.changing:
+            for scan in self.server.scans.values():
+                scan.kept = scan.kept and scan.root != root
+            saved.forget(root)
+        self._json({})
 
     @staticmethod
     def _teller(send: Callable[..., None], scan: Scan) -> Callable[..., None]:
@@ -567,7 +720,12 @@ class Handler(BaseHTTPRequestHandler):
         with scan.looking:
             scan.stop = threading.Event()
 
-            self._stream(lambda send: scan.look(cfg, self._teller(send, scan), self.server.changing))
+            def work(send: Callable[..., None]) -> None:
+                scan.look(cfg, self._teller(send, scan), self.server.changing)
+                with self.server.changing:
+                    scan.keep()
+
+            self._stream(work)
 
     def api_stop(self, body: dict) -> None:
         scan = self.server.scans.get(_get(body, "scan", str))
@@ -668,13 +826,15 @@ class Handler(BaseHTTPRequestHandler):
         scan, paths = self._files(body)
         with self.server.changing:
             self._json(scan.again(paths))
+            scan.keep()
 
     def api_accept(self, body: dict) -> None:
         """The user says these are no traces: leave them out of future scans."""
         scan, findings = self._selected(body, finished=False)
         with self.server.changing:
-            added = config.extend_baseline(scan.root, ((f.path, f.id) for f in findings))
-        self._json({"root": str(scan.root), "added": added})
+            self._json({"root": str(scan.root), "added": config.extend_baseline(scan.root, ((f.path, f.id) for f in findings))})
+            if scan.result:
+                scan.keep()
 
     def api_forget(self, body: dict) -> None:
         """The opposite of accept, for lines of the baseline."""
@@ -723,6 +883,7 @@ class Server(ThreadingHTTPServer):
         self.start = start
         self.token = secrets.token_urlsafe(24)
         self.hosts = {f"{name}:{self.server_port}" for name in ("127.0.0.1", "localhost")}
+        self.files = {name: (path.read_bytes(), kind) for name, (path, kind) in FILES.items()}  # so that an update does not change half of the program
         self.scans: "OrderedDict[str, Scan]" = OrderedDict()
         self.changing = threading.Lock()
 
@@ -733,7 +894,12 @@ class Server(ThreadingHTTPServer):
     def remember(self, key: str, scan: Scan) -> None:
         self.scans[key] = scan
         while len(self.scans) > KEEP_SCANS:
-            self.scans.popitem(last=False)[1].stop.set()
+            self.leave(next(iter(self.scans)))
+
+    def leave(self, key: str) -> None:
+        scan = self.scans.pop(key, None)
+        if scan:
+            scan.stop.set()
 
     def handle_error(self, request: Any, client_address: Any) -> None:
         if not isinstance(sys.exc_info()[1], (ConnectionError, TimeoutError)):

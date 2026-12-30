@@ -7,6 +7,7 @@ export const amount = (count) => numbers.format(count);
 export const plural = (count, word, words = `${word}s`) => `${amount(count)} ${count === 1 ? word : words}`;
 export const sentence = (text) => text.charAt(0).toUpperCase() + text.slice(1) + (/[.!?]$/.test(text) ? "" : ".");
 export const clock = (seconds) => `${Math.floor(seconds / 60)}:${String(Math.floor(seconds % 60)).padStart(2, "0")}`;
+export const date = (time) => new Date(time).toLocaleString("en", { dateStyle: "medium", timeStyle: "short" });
 
 export function h(tag, props = {}, ...children) {
   const node = document.createElement(tag);
@@ -45,12 +46,26 @@ export const plainButton = (text, onclick) => h("button", { type: "button", clas
 /** The key of a shortcut, also when the keyboard is set to another alphabet. */
 export const keyOf = ({ key, code }) => (key > "~" && code.startsWith("Key") ? code.slice(3) : key).toLowerCase();
 
-/** Replace what is in a container, without losing the place of someone who uses the keyboard. */
-export function fill(container, nodes) {
-  if (nodes.length && nodes.length === container.childNodes.length && nodes.every((node, i) => node === container.childNodes[i])) return;
+/** Change what is in a container. What stays is not touched, and someone who uses the keyboard does not lose the place. */
+export function fill(container, content) {
+  const nodes = content.map((one) => (typeof one === "string" ? document.createTextNode(one) : one)), wanted = new Set(nodes);
   const key = container.contains(document.activeElement) && document.activeElement.dataset.key;
-  container.replaceChildren(...nodes);
-  if (key) [...container.querySelectorAll("[data-key]")].find((node) => node.dataset.key === key)?.focus({ preventScroll: true });
+  for (const node of [...container.childNodes]) if (!wanted.has(node)) node.remove();
+  let at = container.firstChild;
+  for (const node of nodes) {
+    if (node === at) at = at.nextSibling;
+    else container.insertBefore(node, at);
+  }
+  if (key && !container.contains(document.activeElement)) [...container.querySelectorAll("[data-key]")].find((node) => node.dataset.key === key)?.focus({ preventScroll: true });
+}
+
+const kept = new Map();
+/** The nodes of a list, one for each key. As long as a key is in the list its node stays the same: a click is not lost when a scan finds more, and bars grow. */
+export function keep(list, keys, make) {
+  const before = kept.get(list) ?? new Map();
+  const now = new Map(keys.map((key) => [key, before.get(key) ?? make(key)]));
+  kept.set(list, now);
+  return [...now.values()];
 }
 
 export const nameOf = (path) => path.replace(/\/$/, "").split("/").pop() || path;

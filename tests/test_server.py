@@ -19,12 +19,14 @@ from llmscan import cleaner, engine, server
 from tests import ProjectTest
 
 
-class ServerTests(ProjectTest):
+class ServerTest(ProjectTest):
+    """A project, and a server to ask about it."""
+
     def setUp(self):
         super().setUp()
         home = self.root.parent / "home"
         home.mkdir()
-        patch = mock.patch.dict(os.environ, {"HOME": str(home)})
+        patch = mock.patch.dict(os.environ, {"HOME": str(home), "XDG_CACHE_HOME": ""})  # so that nothing is kept in the real one
         patch.start()
         self.addCleanup(patch.stop)
         self.server = server.Server(0)
@@ -55,6 +57,9 @@ class ServerTests(ProjectTest):
         messages = [json.loads(line) for line in content.splitlines()]
         messages[-1]["findings"] = [f for m in messages for f in m.get("found", [])]
         return messages
+
+
+class ServerTests(ServerTest):
 
     # Security
 
@@ -458,7 +463,7 @@ class ServerTests(ProjectTest):
         self.assertEqual((found, gone, messages[-1]["files"]), ([], [], 0))
 
     def test_looking_for_phrases_needs_a_scan(self):
-        self.assertIn("no longer available", self.api("look", {"scan": "s1"}, 400)["error"])
+        self.assertIn("no longer in memory", self.api("look", {"scan": "s1"}, 400)["error"])
         self.scan()
         self.write({".llmscanrc.json": '{"custom_phrases": [{"find": "a"}]}'})
         self.assertIn("only one letter", self.api("look", {"scan": "s1"}, 400)["error"])

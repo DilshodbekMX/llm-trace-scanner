@@ -1,10 +1,10 @@
 // The list of results: what is in it, what is ticked and which one is open.
 
-import { $, amount, complain, h, icon, nameOf, notice, pathParts, plainButton, plural, quiet, split } from "./dom.js";
+import { $, amount, complain, fill, h, icon, keep, nameOf, notice, pathParts, plainButton, plural, quiet, split } from "./dom.js";
 import { api, ask, load } from "./api.js";
-import { about, brief, showDetail, showSummary } from "./detail.js";
-import { renderFacets } from "./facets.js";
-import { VIEWS, cleanable, filter, filtering, label, onFilter, passes, scan, setFilter, setSure, viewOf, wide } from "./state.js";
+import { about, brief, showDetail, showSummary, summary } from "./detail.js";
+import { holdStill, renderFacets, thisFolder, typeChips } from "./facets.js";
+import { EVERY_TYPE, VIEWS, cleanable, filter, filtering, label, onFilter, passes, scan, setFilter, setSure, viewOf, wide } from "./state.js";
 
 const PAGE = 150; // results added to the page at a time
 const FEW = 30; // changed files that are replaced in the list one by one, so that it stays where it is
@@ -25,8 +25,10 @@ export function totals() {
   return sums;
 }
 
+export const NO_FILTERS = { text: "", tool: null, folder: "", here: false, types: EVERY_TYPE, phrase: null };
+
 export function resetResults() {
-  Object.assign(filter, { view: "clean", picked: false, text: "", tool: null, folder: "", types: new Set(), phrase: null });
+  Object.assign(filter, NO_FILTERS, { view: "clean", picked: false });
   $("search").value = "";
   list.visible = { clean: [], sentences: [], reported: [] };
   list.current = list.order = null;
@@ -81,6 +83,7 @@ function inOrder() {
 }
 
 export function renderList() {
+  const release = holdStill();
   list.visible = { clean: [], sentences: [], reported: [] };
   resetRows();
   const add = (index) => matches(index) && list.visible[viewOf(scan.findings[index])].push(index);
@@ -92,6 +95,7 @@ export function renderList() {
   const at = shownNow().indexOf(list.current);
   if (wide.matches && at >= 0 && at < list.rendered) open(list.current);
   else closeCurrent();
+  release();
 }
 onFilter(renderList);
 
@@ -150,7 +154,7 @@ function resultRow(index, f) {
     : null;
   const what = brief(f);
   const [before, trace, after] = split(f.match ?? nameOf(f.path), f.highlight ?? [0, Infinity]);
-  return h("div", { className: `row${f.category === "file" ? " file" : ""}${scan.running ? " arrived" : ""}`, "data-index": index }, box,
+  return h("div", { className: `row${f.category === "file" ? " file" : ""}${scan.running && !scan.opening ? " arrived" : ""}`, "data-index": index }, box,
     h("button", { type: "button", className: "open", ariaExpanded: wide.matches ? null : "false", onclick: () => open(index) },
       f.category === "file"
         ? h("span", { className: "path mono" }, icon(f.path.endsWith("/") ? "folder" : "file"), h("span", {}, pathParts(f.path)))
@@ -316,13 +320,13 @@ export function choose(indexes, wanted) {
 export const chooseAll = (wanted) => choose(shownNow(), wanted);
 
 export function renderCounts() {
-  const here = shownNow();
+  const shown = shownNow(), release = holdStill();
   renderFacets(Object.fromEntries(Object.entries(list.visible).map(([name, visible]) => [name, visible.length])));
   $("results").dataset.view = filter.view;
   $("list-title").textContent = VIEWS[filter.view].title;
   $("list-note").textContent = VIEWS[filter.view].note;
 
-  const own = filter.view === "reported" ? [] : here;
+  const own = filter.view === "reported" ? [] : shown;
   const ticked = own.filter((index) => !scan.kept.has(index)).length;
   $("all").checked = ticked > 0;
   $("all").indeterminate = ticked > 0 && ticked < own.length;
@@ -335,10 +339,10 @@ export function renderCounts() {
   $("review").title = scan.running ? "You can clean when the scan is over" : "";
   $("export-button").disabled = $("replace-button").disabled = scan.running;
   if (!scan.running) document.title = scan.root ? `${plural(totals().clean, "trace")} to clean - ${nameOf(scan.root)}` : "LLM Trace Scanner";
-  $("summary").textContent = scan.running ? "" : scan.summary;
+  fill($("summary"), scan.running ? [] : summary());
 
-  $("nothing").hidden = here.length > 0;
-  $("nothing").textContent = filtering() ? "Nothing here matches the filters." : scan.running ? "Nothing here so far." : "Nothing here.";
+  $("nothing").hidden = shown.length > 0;
+  fill($("nothing"), filtering() ? ["Nothing here matches the filters. ", unfilter] : [scan.running ? "Nothing here so far." : "Nothing here."]);
 
   const names = filter.view !== "reported" || filter.sure.has("low") ? 0
     : scan.findings.filter((f, index) => f.confidence === "low" && !scan.hidden.has(index) && Object.entries(passes(f)).every(([key, ok]) => ok || key === "sure")).length;
@@ -348,10 +352,19 @@ export function renderCounts() {
       plainButton("Show them", () => setSure("low", true)));
   }
 
-  const chip = (text, clear) => h("button", { type: "button", title: "Show everything again", onclick: () => setFilter(clear) }, text, icon("close"));
-  $("filters").replaceChildren(...[filter.phrase && chip(`\u201c${filter.phrase.find}\u201d`, { phrase: null }), filter.tool && chip(label(filter.tool), { tool: null }), filter.folder && chip(filter.folder, { folder: "" }),
-    ...[...filter.types].map((type) => chip(type, { types: new Set([...filter.types].filter((other) => other !== type)) }))].filter(Boolean));
+  const chips = new Map([
+    filter.phrase && [`\u201c${filter.phrase.find}\u201d`, () => setFilter({ phrase: null })], filter.tool && [label(filter.tool), () => setFilter({ tool: null })],
+    filter.here ? [thisFolder(), () => setFilter({ here: false })] : filter.folder && [filter.folder, () => setFilter({ folder: "" })], ...typeChips(),
+  ].filter(Boolean));
+  fill($("filters"), keep("chips", [...chips.keys()], (text) => h("button", { type: "button", title: "Take this filter away", "data-key": text, onclick: chips.get(text) }, text, icon("close"))));
+  release();
 }
+
+const unfilter = plainButton("Show everything", () => {
+  $("search").value = "";
+  filter.sure.add("high").add("medium");
+  setFilter(NO_FILTERS);
+});
 
 /* Results that are no traces */
 

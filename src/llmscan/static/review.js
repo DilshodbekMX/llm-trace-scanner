@@ -4,8 +4,8 @@ import { $, amount, complain, h, icon, iconButton, notice, pathParts, plural, se
 import { api, ask } from "./api.js";
 import { codeLines } from "./detail.js";
 import { chosen, renderCounts } from "./results.js";
-import { scanAgain, startScan, stopScan } from "./scan.js";
-import { scan } from "./state.js";
+import { openFolder, scanAgain, startScan, stopScan } from "./scan.js";
+import { info, scan } from "./state.js";
 
 const dialog = $("dialog");
 const close = () => dialog.close();
@@ -63,7 +63,7 @@ export async function review(pinned = false) {
 export const reasons = (kept) => kept.map(([path, reason]) => `${path}: ${reason}`);
 
 /** Show what is left in files that have changed. */
-export const lookAgain = (paths) => scanAgain(paths).catch(() => startScan({ keepNotice: true })); // it may know them no more
+export const lookAgain = (paths) => scanAgain(paths).catch(() => (info.recent ? openFolder(scan.root, { keepNotice: true, again: true }) : startScan({ keepNotice: true }))); // it may know them no more
 
 async function clean(selected, pinned, button) {
   button.disabled = true;

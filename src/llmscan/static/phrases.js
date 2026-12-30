@@ -2,8 +2,9 @@
 
 import { $, amount, h, icon, iconButton, notice, plainButton, plural, quiet, sentence } from "./dom.js";
 import { api, ask } from "./api.js";
-import { chosenPath, showApplied } from "./form.js";
-import { messages, startScan, takeFindings } from "./scan.js";
+import { chosenPath, scannedAt, showApplied } from "./form.js";
+import { NO_FILTERS } from "./results.js";
+import { follow, openFolder, startScan, takeFindings } from "./scan.js";
 import { info, knownTools, scan, setFilter } from "./state.js";
 
 const NAME = "NAME"; // stands for a tool in the phrases that the scanner knows
@@ -99,7 +100,7 @@ function found(phrase) {
   const { all, reported } = places(phrase);
   if (!all) return h("span", { className: "note" }, look.running ? "None so far" : "Not found");
   return [h("button", { type: "button", className: "plain-button", title: "Show them in the results", onclick: () => {
-    setFilter({ phrase, text: "", tool: null, folder: "", types: new Set(), picked: false });
+    setFilter({ ...NO_FILTERS, phrase, picked: false });
     $("search").value = "";
     location.hash = "scan";
   } }, plural(all, "place")), reported ? h("small", { title: "Nothing is changed in program code and in patches, because they could stop working" }, reported === all ? "only reported" : `${amount(reported)} only reported`) : null];
@@ -136,7 +137,9 @@ function showState() {
   $("look").hidden = !own.phrases.length;
   $("look-bar").hidden = $("look-stop").hidden = true;
   if (scan.running && isScanned()) node.replaceChildren("They are looked for as soon as the scan is over.");
+  else if (!isScanned() && scannedAt(own.root)) node.replaceChildren("They are looked for in the next scan of this folder. ", plainButton("Look for them now", () => openFolder(own.root, { stay: true }).then(lookAround)));
   else if (!isScanned()) node.replaceChildren("They are looked for in the next scan of this folder. ", plainButton("Scan now", () => startScan()));
+  else if (scan.outdated) node.replaceChildren("They have changed since the last scan. ", plainButton("Look for them", lookAround));
   else if (look.stopped) node.replaceChildren("Stopped before the end, so some places may be missing. ", plainButton("Look again", lookAround));
   else node.replaceChildren("They were looked for in all files. ", plainButton("Show the results", () => { location.hash = "scan"; }));
 }
@@ -158,29 +161,34 @@ async function lookAround() {
   look.ended = run();
 }
 
+/** Look for what has changed since the last scan. */
+export async function lookNow() {
+  await loadPhrases();
+  await lookAround();
+}
+
 async function run() {
+  const { id } = scan, isMine = () => scan.id === id; // the page may go on to another folder meanwhile
   Object.assign(look, { running: true, some: false, stopped: false });
   show();
   showProgress({ share: null, files_done: 0, files_listed: 0, places: 0 });
   try {
-    const response = await api("look", { scan: scan.id });
-    for await (const message of messages(response.body)) {
-      if (message.type === "progress") showProgress(message);
-      else if (message.type === "part") { // from the files that had results, and the other files come now
-        takeFindings(message);
-        look.some = true;
-        show();
-      }
-      else if (message.type === "error") throw new Error(sentence(message.message));
-      else if (message.type === "done") {
-        look.stopped = message.stopped;
-        takeFindings(message);
-        for (const what of message.too_many) notice(`${what} is in more than 10,000 places, and the others are not in the results. Longer phrases are found in fewer places.`, { bad: true });
-      }
+    const result = await follow("look", { scan: id }, (message) => {
+      if (!isMine()) return;
+      if (message.type === "progress") return showProgress(message);
+      takeFindings(message); // from the files that had results, and the other files come now
+      look.some = true;
+      show();
+    });
+    if (isMine()) {
+      look.stopped = result.stopped;
+      scan.outdated = false;
+      takeFindings(result);
+      for (const what of result.too_many) notice(`${what} is in more than 10,000 places, and the others are not in the results. Longer phrases are found in fewer places.`, { bad: true });
     }
   } catch (error) {
-    look.stopped = true;
-    notice(error.message, { bad: true });
+    look.stopped = isMine();
+    if (isMine()) notice(error.message, { bad: true });
   }
   look.running = false;
   show();

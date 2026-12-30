@@ -1,6 +1,6 @@
 // The settings of a project, which are kept in its .llmscanrc.json.
 
-import { $, complain, copyButton, h, iconButton, plural, sentence } from "./dom.js";
+import { $, complain, copyButton, date, h, iconButton, plural, sentence } from "./dom.js";
 import { api, ask } from "./api.js";
 import { chosenPath, nameTools, showApplied, toolMenu } from "./form.js";
 import { restore } from "./review.js";
@@ -82,7 +82,7 @@ export async function loadSettings(discard = false) {
     project.tools.clear();
     for (const tool of config.llms ?? []) project.tools.add(tool);
     nameTools($("set-tools"), project.tools);
-    $("settings-for").replaceChildren("For ", h("code", {}, root), exists ? ". The llm-scan command uses the same file." : ". The file is created when you save, and the llm-scan command uses it too.");
+    $("settings-for").replaceChildren("For ", h("code", {}, root), exists ? ". The llm-scan command uses the same file." : ". These are the defaults. What you change is saved in the folder itself, where the llm-scan command finds it too.");
     $("set-gitignore").checked = config.respect_gitignore === true;
     $("set-exclude").value = (config.exclude ?? []).join("\n");
     $("set-size").value = config.max_file_size ? config.max_file_size / 1048576 : "";
@@ -125,7 +125,7 @@ const empty = (text) => h("li", { className: "note" }, h("span", {}, text));
 async function loadBackups() {
   const { backups } = await ask("backups", { path: project.root });
   $("backups").replaceChildren(...(backups.length ? backups.map(({ id, created, moved, edited }) => h("li", {},
-    h("span", {}, new Date(created).toLocaleString("en", { dateStyle: "medium", timeStyle: "short" }), h("small", {}, `${plural(moved, "item")} moved, ${plural(edited, "file")} edited`)),
+    h("span", {}, date(created), h("small", {}, `${plural(moved, "item")} moved, ${plural(edited, "file")} edited`)),
     h("button", { type: "button", onclick: () => { location.hash = "scan"; restore(project.root, id); } }, "Restore"))) : [empty("There are none yet.")]));
 }
 

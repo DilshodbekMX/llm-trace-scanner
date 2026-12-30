@@ -9,7 +9,7 @@ from bisect import bisect_right
 from collections import defaultdict
 from dataclasses import dataclass, replace
 from functools import cached_property, lru_cache, wraps
-from typing import Any, Callable, Iterable, Optional
+from typing import Any, Callable, Iterable, Iterator, Optional
 
 from llmscan import credits, uzbek
 from llmscan.credits import EMOJI
@@ -886,8 +886,21 @@ def _merged(windows: Iterable[tuple[int, int]]) -> list[tuple[int, int]]:
     return merged
 
 
+def _runs(text: str, lines: Iterable[tuple[int, int]]) -> Iterator[tuple[int, int]]:
+    """Lines that follow each other as one part of the text."""
+    first = last = -1
+    for start, end in sorted(lines):
+        if last < 0 or text[last:start] not in ("\n", "\r\n"):
+            if last >= 0:
+                yield first, last
+            first = start
+        last = end
+    if last >= 0:
+        yield first, last
+
+
 def _wider(text: str, start: int, end: int, lines: int) -> tuple[int, int]:
-    """A line with some of those around it."""
+    """A part of the text with some of the lines around it."""
     for _ in range(lines):
         if start and text[start - 1] == "\n":
             start = max(_line_bounds(text, start - 1)[0], start - _NEAR)
@@ -956,7 +969,7 @@ class Finder:
                 on.add((start, end))
                 at = lowered.find(hint, max(after, at + 1))
             for rule in self.by_hint[hint]:
-                lines.setdefault(id(rule), (rule, set()))[1].update(on if rule.lines == 1 else (_wider(text, *line, rule.lines - 1) for line in on))
+                lines.setdefault(id(rule), (rule, set()))[1].update(on if rule.lines == 1 else (_wider(text, *run, rule.lines - 1) for run in _runs(text, on)))
 
         found = [_match(rule, text, m, suffix) for rule, windows in lines.values() for start, end in _merged(windows)
                  for m in rule.regex.finditer(text, start, end)

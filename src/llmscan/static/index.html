@@ -5,6 +5,8 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="token" content="{{TOKEN}}">
 <meta name="start" content="{{START}}">
+<meta name="version" content="{{VERSION}}">
+<meta name="installed" content="{{INSTALLED}}">
 <title>LLM Trace Scanner</title>
 <link rel="icon" href="/icon.svg">
 <link rel="preload" href="/fonts/plex-sans.woff2" as="font" type="font/woff2" crossorigin>
@@ -96,6 +98,10 @@
 </div>
 
 <main>
+<div id="outdated" class="outdated" role="status" hidden>
+  <svg><use href="#i-alert"/></svg>
+  <p id="outdated-text"></p>
+</div>
 <section id="view-scan" data-state="start">
   <header class="hello">
     <h1>Find the traces AI tools left in your project</h1>
@@ -353,7 +359,7 @@
     <li><svg><use href="#i-cut"/></svg><p><b>Patches still apply.</b> They are only reported. Without one of its lines a patch does not apply any more.</p></li>
     <li><svg><use href="#i-home"/></svg><p><b>Your home folder is never cleaned,</b> because it holds the settings of the AI tools you use.</p></li>
     <li><svg><use href="#i-git"/></svg><p><b>Git history is not rewritten.</b> Commit messages that already exist stay as they are.</p></li>
-    <li><svg><use href="#i-lock"/></svg><p><b>Nothing leaves this computer.</b> The page can only be opened from here, and nothing is sent anywhere.</p></li>
+    <li><svg><use href="#i-lock"/></svg><p><b>Nothing leaves this computer.</b> The page can only be opened from here, and nothing is sent anywhere. <span id="kept">The results of the last eight folders are kept in <code></code>, where other users cannot read them, so that you can come back to them without a new scan. The × next to a folder deletes them.</span></p></li>
   </ul>
 
   <h2>Keyboard</h2>

@@ -1,7 +1,7 @@
 // Which folder to scan, and what to look for in it.
 
-import { $, amount, complain, fill, h, nameOf, plainButton, plural } from "./dom.js";
-import { ask, store } from "./api.js";
+import { $, amount, complain, date, fill, h, iconButton, keep, nameOf, plainButton, plural } from "./dom.js";
+import { api, ask, store } from "./api.js";
 import { info, label, scan } from "./state.js";
 
 export const chosenTools = new Set();
@@ -10,32 +10,96 @@ export const skipped = () => $("exclude").value.split(",").map((item) => item.tr
 
 /* Recent folders */
 
-export function remember(path, result = {}) {
-  const recent = store.get("recent", []);
-  const before = recent.find((entry) => entry.path === path);
-  store.set("recent", [{ ...before, path, exclude: $("exclude").value.trim(), ...result }, ...recent.filter((entry) => entry !== before)].slice(0, 8));
-  renderRecent();
+const recent = { folders: [], open: () => {}, opening: "", asking: "" };
+export const lastFolder = () => recent.folders[0]?.path ?? "";
+
+/** The folders whose results the scanner has kept, and those that only this browser knows from before it did that. */
+export function loadRecent() {
+  const known = store.get("recent", []), kept = info.recent ?? [];
+  recent.folders = [...kept.map((entry) => ({ ...entry, exclude: entry.exclude.join(", ") })), ...known.filter(({ path }) => !kept.some((entry) => entry.path === path))].slice(0, 8);
+  showRecent();
 }
 
-function renderRecent() {
-  const recent = store.get("recent", []);
-  $("recent").hidden = !recent.length;
-  fill($("recent-list"), recent.map(({ path, exclude, clean, sentences, reported }) => h("li", {}, h("button", {
-    type: "button", "data-key": path, onclick: () => { fillIn(path, exclude); $("go").focus(); },
-    title: `${path}${clean === undefined ? "" : `\nLast scan: ${amount(clean)} to clean, ${amount(sentences)} inside sentences, ${amount(reported)} only reported`}`,
-  }, h("b", {}, nameOf(path)), clean === undefined ? null : h("i", {}, amount(clean + sentences + reported)),
-  h("span", { className: "note" }, h("bdi", {}, path.slice(0, -nameOf(path).length - 1)))))));
+function setFolders(folders) {
+  recent.folders = folders;
+  store.set("recent", folders.map(({ path, exclude, clean, sentences, reported }) => ({ path, exclude, clean, sentences, reported })));
+  showRecent();
 }
 
-export function fillIn(path, exclude = "") {
+/** Put a folder on top of the list. */
+export function remember(path) {
+  const before = recent.folders.find((entry) => entry.path === path);
+  setFolders([{ ...before, path, exclude: $("exclude").value.trim() }, ...recent.folders.filter((entry) => entry !== before)].slice(0, 8));
+}
+
+/** What the last scan of a folder has found, unless the user has just taken it off the list. */
+export const rememberResults = (path, result) => setFolders(recent.folders.map((entry) => (entry.path === path ? { ...entry, ...result } : entry)));
+
+async function forget(path) {
+  recent.asking = "";
+  setFolders(recent.folders.filter((entry) => entry.path !== path));
+  if (info.recent) await api("drop", { path }).catch(complain);
+}
+
+/** When the results of a folder were found, if they are still there. */
+export const scannedAt = (path) => recent.folders.find((entry) => entry.path === path)?.when;
+
+/** Say which folder is being opened. */
+export function showOpening(path) {
+  recent.opening = path;
+  showRecent();
+}
+
+const newFolder = (path) => h("button", { type: "button", className: "folder", "data-key": path, onclick: () => recent.open(path) },
+  h("b", {}, nameOf(path)), h("i"), h("span", { className: "note" }, h("bdi", {}, path.slice(0, -nameOf(path).length - 1))));
+
+function newEntry(path) {
+  const question = () => { recent.asking = path; showRecent(); $("recent-list").querySelector(".asks button").focus(); };
+  return h("li", {}, newFolder(path), iconButton("close", `Forget ${nameOf(path)}`, question, { "data-key": `forget ${path}` }));
+}
+
+const newQuestion = (key) => {
+  const path = key.slice(1), keepIt = () => {
+    recent.asking = "";
+    showRecent();
+    [...$("recent-list").querySelectorAll("[data-key]")].find((node) => node.dataset.key === path).focus();
+  };
+  return h("li", { className: "asks", onkeydown: (event) => { if (event.key === "Escape") { event.stopPropagation(); keepIt(); } } }, h("p", {}, `Forget ${nameOf(path)} and what its scan has found?`),
+    h("button", { type: "button", onclick: keepIt }, "Keep"), h("button", { type: "button", onclick: () => forget(path) }, "Forget"));
+};
+
+function showRecent() {
+  const { folders, asking, opening } = recent;
+  $("recent").hidden = !folders.length;
+  const items = keep("recent", folders.map(({ path }) => (path === asking ? `?${path}` : path)), (key) => (key[0] === "?" ? newQuestion(key) : newEntry(key)));
+  folders.forEach(({ path, clean, sentences, reported, when, stopped }, i) => {
+    if (path === asking) return;
+    const [folder, cross] = items[i].children, found = clean === undefined ? "" : `${amount(clean)} to clean, ${amount(sentences)} inside sentences, ${amount(reported)} only reported`;
+    folder.children[1].textContent = found && amount(clean + sentences + reported);
+    folder.title = [path, found, when && `Scanned ${date(when * 1000)}${stopped ? ", not to the end" : ""}`].filter(Boolean).join("\n");
+    folder.disabled = scan.running && path !== scan.root && path !== opening;
+    cross.hidden = scan.running && path === scan.root;
+    folder.ariaBusy = String(path === opening);
+    folder.setAttribute("aria-current", String(path === scan.root));
+  });
+  fill($("recent-list"), items);
+}
+
+/** Put a folder into the form, with what was skipped in its last scan and which tools it was about. */
+export function fillIn(path, { exclude = "", tools = null } = recent.folders.find((entry) => entry.path === path) ?? {}) {
   $("path").value = path;
   $("exclude").value = exclude;
+  if (tools) {
+    chosenTools.clear();
+    for (const tool of tools) chosenTools.add(tool);
+    nameTools($("tools-button"), chosenTools);
+  }
   pathChanged();
 }
 
 /* What the form says */
 
-export function pathChanged() {
+function pathChanged() {
   showButton();
   showApplied();
   dispatchEvent(new Event("projectchange"));
@@ -44,29 +108,29 @@ export function pathChanged() {
 export function showButton() {
   const again = scan.root && scan.root === chosenPath();
   const button = $("go");
-  button.firstElementChild.textContent = scan.running ? (scan.stopping ? "Stopping" : "Stop") : again ? "Scan again" : "Scan";
+  button.firstElementChild.textContent = scan.running ? (scan.stopping ? "Stopping" : scan.opening ? "Cancel" : "Stop") : again ? "Scan again" : "Scan";
   button.classList.toggle("primary", !scan.running && !again);
   button.disabled = scan.running && scan.stopping;
 }
 
-/** Say which saved settings the scan is going to use. */
+/** Say which settings the scan is going to use, and whether there are results of an earlier one. */
 export async function showApplied() {
   const path = chosenPath();
   const node = $("applied");
-  node.replaceChildren();
-  if (!path) return;
-  let text;
+  if (!path) return node.replaceChildren();
+  let parts;
   try {
-    const { exists, config, problem } = await ask("config", { path });
+    const { config, problem } = await ask("config", { path });
     if (path !== chosenPath()) return;
-    const parts = [config.respect_gitignore && ".gitignore on", config.exclude?.length && `${config.exclude.length} skipped`,
+    parts = problem ? ["there is a mistake in the file"] : [config.respect_gitignore && ".gitignore on", config.exclude?.length && `${config.exclude.length} skipped`,
       config.llms?.length && plural(config.llms.length, "tool"), config.custom_phrases?.length && plural(config.custom_phrases.length, "own phrase"),
       config.custom_patterns?.length && plural(config.custom_patterns.length, "own pattern")].filter(Boolean);
-    text = problem ? "The settings file has a mistake. " : exists ? `Saved settings: ${parts.join(", ") || "defaults"}. ` : "No saved settings. ";
   } catch {
-    return;
+    return node.replaceChildren();
   }
-  node.append(text, h("a", { href: "#settings" }, "Settings"));
+  const when = path !== scan.root && scannedAt(path);
+  node.replaceChildren(h("a", { href: "#settings" }, "Settings"), `: ${parts.join(", ") || "default"}`,
+    ...(when ? [h("br"), `Scanned ${date(when * 1000)}. `, plainButton("Show the results", () => recent.open(path))] : []));
 }
 
 async function suggestFolders() {
@@ -80,7 +144,7 @@ async function browse() {
   $("browse").disabled = true;
   try {
     const { path } = await ask("browse", { path: chosenPath() });
-    if (path) fillIn(path, $("exclude").value);
+    if (path) fillIn(path, { exclude: $("exclude").value });
   } catch (error) {
     complain(error);
   } finally {
@@ -125,8 +189,9 @@ export function toolMenu(menu, button, chosen, changed = () => {}) {
   placeMenu(menu, button);
 }
 
-export function startForm() {
-  renderRecent();
+/** Gets the function that shows the results of a recent folder. */
+export function startForm(open) {
+  recent.open = open;
   toolMenu($("tools-menu"), $("tools-button"), chosenTools);
   $("path").addEventListener("change", pathChanged);
   $("path").addEventListener("input", () => { showButton(); suggestFolders(); });
