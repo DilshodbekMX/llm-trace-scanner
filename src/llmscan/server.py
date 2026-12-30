@@ -24,12 +24,12 @@ import webbrowser
 from collections import Counter, OrderedDict
 from dataclasses import asdict, dataclass, field, fields, replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from itertools import groupby
+from itertools import count, groupby
 from pathlib import Path
 from typing import Any, Callable, Iterable, Optional, Union
 
 from llmscan import __version__, cleaner, config, editing, engine, examples, report, saved, unlock
-from llmscan.cleaner import LOCKED, PINNED
+from llmscan.cleaner import LOCKED, NEEDED, PINNED
 from llmscan.matcher import decode
 from llmscan.rules import (FILENAME_RULES, LOW, MOVE, PATH_RULES, REPORT, RULE_IDS, SEVERITY, STRIP, SUGGEST, TEXT_RULES, TOOLS,
                            Phrase, TextRule, phrase)
@@ -50,7 +50,7 @@ HEADERS = {
 MAX_BODY = 16 * 1024 * 1024  # a text that is edited comes in one piece
 KEEP_SCANS = 4
 DIFF_LINES = 300
-SHOWN_FILES = 100  # when words are replaced in more files, the page asks for the changes of the others when it needs them
+SHOWN_FILES = 100  # when more files change, the page asks for the changes of the others when it needs them
 AROUND = 6  # lines before and after a finding
 FIRST_LINES = 40  # of a file that is a trace as a whole, or that is named after a tool
 LONG_LINE = 400  # characters; of longer lines the page gets what surrounds the part that matters
@@ -61,6 +61,9 @@ TOTALS = [f.name for f in fields(engine.ScanResult) if f.name not in ("root", "f
 # A file is looked at again as soon as it has changed, and that is counted as a part of the change.
 FINAL = {"check", "change", "move", "back"}  # after these, a file is done
 COSTS = {"lists": 0, "check": 25, "find": 1, "unlock": 0, "copy": 1, "change": 12, "back": 12, "move": 1}
+
+
+Put = dict[str, Optional[str]]  # what takes the place of words that are only reported: others, nothing, or None when they are to stay
 
 
 class BadRequest(ValueError):
@@ -82,7 +85,7 @@ def _in_order(findings: Iterable[engine.Finding]) -> list[engine.Finding]:
 
 def _told(finding: engine.Finding) -> dict:
     """A finding for the page."""
-    own = {"covers": finding.covers, "yours": finding.yours}
+    own = {"covers": finding.covers, "yours": finding.yours, "stays": not cleaner.can_change(finding)}
     return {**finding.to_dict(), **{key: value for key, value in own.items() if value}}
 
 
@@ -106,6 +109,7 @@ class Scan:
     kept: bool = True  # whether the results are kept for the next time
     version: str = __version__  # of the scanner that has scanned
     reviewed: Optional[tuple[tuple, cleaner.Plan]] = None  # what the page shows of a cleaning, and what that is for
+    picked: Optional[tuple[tuple, dict[str, cleaner.Picked]]] = None  # the files that were read for it, and the results in them
 
     @classmethod
     def start(cls, root: Path, tools: list[str], exclude: list[str], **more: Any) -> "Scan":
@@ -248,18 +252,24 @@ class Scan:
         self.gone.update(old.values())
         return {"found": found, "gone": sorted(old.values()), "turn": self._put_in_order(new)}
 
-    def planned(self, chosen: list[int]) -> Optional[cleaner.Plan]:
+    def planned(self, chosen: list[int], put: Put) -> Optional[cleaner.Plan]:
         """What cleaning these results would do, if that was worked out already and nothing has changed since."""
-        return self.reviewed[1] if self.reviewed and self.reviewed[0] == (chosen, self.turn) else None
+        return self.reviewed[1] if self.reviewed and self.reviewed[0] == (chosen, put, self.turn) else None
 
-    def plan(self, chosen: list[int], **watch: Any) -> cleaner.Plan:
+    def plan(self, chosen: list[int], put: Put, **watch: Any) -> cleaner.Plan:
         """Work out what cleaning these results would do. That takes a while, so it is remembered from the review until the cleaning."""
         what, findings = (chosen, self.turn), [self.findings[i] for i in chosen]
         if self.recorded is None:
             self.recorded = cleaner.recorded_checksums(self.root, **watch)
-        plan = cleaner.plan(self.root, findings, self.options, checksums=self.recorded, **watch)
-        self.reviewed = what, plan
+        if self.picked is None or self.picked[0] != what:
+            self.picked = what, {}
+        plan = cleaner.plan(self.root, findings, self.options, checksums=self.recorded, put=put, picked=self.picked[1], **watch)
+        self.reviewed = (chosen, put, self.turn), plan
         return plan
+
+    def forget_review(self) -> None:
+        """It can be as large as all files that it changes."""
+        self.reviewed = self.picked = None
 
 
 class _Folders:
@@ -359,6 +369,13 @@ def _strings(body: dict, key: str) -> list[str]:
     return value
 
 
+def _put(body: dict) -> Put:
+    put = _get(body, "put", dict, {})
+    if not all(by is None or isinstance(by, str) and by.isprintable() for by in put.values()):
+        raise BadRequest("put must be an object that has a line of text or null for some words")
+    return put
+
+
 def _folder(body: dict) -> Path:
     typed = _get(body, "path", str).strip()
     if not typed:
@@ -428,6 +445,15 @@ def _slide(text: str, start: int, end: int) -> int:
     return 0
 
 
+def _whole_words(old: str, new: str, start: int, end: int) -> tuple[int, int]:
+    """How much two lines have in common at their ends, without parts of a word: "Claude" is not "Carl" with another end."""
+    while start and old[start - 1].isalnum() and (old[start:start + 1].isalnum() or new[start:start + 1].isalnum()):
+        start -= 1
+    while end and old[-end].isalnum() and (old[-end - 1:-end].isalnum() or new[-end - 1:-end].isalnum()):
+        end -= 1
+    return start, end
+
+
 def _diff(edit: cleaner.Edit, context: int = 2) -> list[dict]:
     """The lines that change and their neighbours, numbered as in the file before the change."""
     rows: list[dict] = []
@@ -455,8 +481,11 @@ def _diff(edit: cleaner.Edit, context: int = 2) -> list[dict]:
                 break
             shared = [cleaner.common_ends(before["text"], row["text"]) for before in candidates]
             best = max(range(len(shared)), key=lambda n: sum(shared[n]))
-            start, end = shared[best]
-            back = _slide(candidates[best]["text"], start, len(candidates[best]["text"]) - end) if start + end == len(row["text"]) else 0
+            (start, end), before, back = shared[best], candidates[best]["text"], 0
+            if start + end == len(row["text"]):  # something was only taken out
+                back = _slide(before, start, len(before) - end)
+            elif start + end < len(before):
+                start, end = _whole_words(before, row["text"], start, end)
             for one in (candidates[best], row):
                 one["part"] = start - back, len(one["text"]) - end - back
             at += best + 1
@@ -466,7 +495,7 @@ def _diff(edit: cleaner.Edit, context: int = 2) -> list[dict]:
 def _edit(edit: cleaner.Edit, lines: int = DIFF_LINES) -> dict:
     """An edit for the page. Without lines, it says that there are more to ask for."""
     diff = _diff(edit) if lines else []
-    return {"path": edit.path, "count": edit.count, "diff": diff[:lines], "more": max(len(diff) - lines, 0) if lines else None, "lock": edit.lock and asdict(edit.lock)}
+    return {"path": edit.path, "count": edit.count, "names": edit.names, "diff": diff[:lines], "more": max(len(diff) - lines, 0) if lines else None, "lock": edit.lock and asdict(edit.lock)}
 
 
 def _named(finding: engine.Finding, text: str) -> list[tuple[int, int]]:
@@ -963,47 +992,63 @@ class Handler(BaseHTTPRequestHandler):
     # Cleaning
 
     def api_preview(self, body: dict) -> None:
-        """What cleaning would do. It also tells what is held back, so that the page can show that as well when the user insists on it."""
-        scan, chosen = self._selected(body)
+        """What cleaning would do.
+
+        It also tells what is held back, so that the page can show that as well when the user insists on it, and the words that
+        are only reported, so that the user can put others in their place.
+        """
+        (scan, chosen), put = self._selected(body), _put(body)
         cleaner.check_root(scan.root)
         for other in list(self.server.scans.values()):
-            other.reviewed = None  # it can be as large as all files that it changes
+            if other is not scan:
+                other.forget_review()
+        numbers = count()
 
         def shown(change: Union[cleaner.Edit, cleaner.Move]) -> dict:
-            return _edit(change) if isinstance(change, cleaner.Edit) else asdict(change)
+            return asdict(change) if isinstance(change, cleaner.Move) else _edit(change) if next(numbers) < SHOWN_FILES else _edit(change, 0)
 
         def work(answer: Callable[..., None], expect: Callable[..., None], **watch: Any) -> None:
             expect(dict.fromkeys(scan.findings[i].path for i in chosen))
-            plan = scan.plan(chosen, **watch)
-            answer(moves=[*map(shown, plan.moves)], edits=[*map(shown, plan.edits)], kept=plan.kept,
+            plan = scan.plan(chosen, put, **watch)
+            words = sorted(([text, places, files] for text, (places, files) in plan.words.items()), key=lambda row: (-row[2], -row[1], row[0]))
+            answer(words=words, moves=[*map(shown, plan.moves)], edits=[*map(shown, plan.edits)], kept=plan.kept,
                    held=[{**shown(one.change), "why": one.why} for one in plan.held], all_lists=plan.all_lists)
 
         self._watched(body, ["lists", "check"], work, changes=False)
 
+    def api_change(self, body: dict) -> None:
+        """The changes in one of the files that are reviewed, when there were too many to send those of all."""
+        scan, rel = self._file(body)
+        plan = scan.reviewed[1] if scan.reviewed else cleaner.Plan(scan.root)
+        edit = next((edit for edit in (*plan.edits, *(one.change for one in plan.held)) if isinstance(edit, cleaner.Edit) and edit.path == rel), None)
+        if edit is None:
+            raise BadRequest("this review is no longer up to date, close it and open it again")
+        self._json(_edit(edit))
+
     def api_cancel(self, body: dict) -> None:
         """The user has closed the review."""
-        self._scan_of(body).reviewed = None
+        self._scan_of(body).forget_review()
         self._json({})
 
     def api_clean(self, body: dict) -> None:
         """Clean what was reviewed, and look at every file again right after it has changed."""
-        scan, chosen = self._selected(body)
+        (scan, chosen), put = self._selected(body), _put(body)
         cleaner.check_root(scan.root)
-        insist, actions = {PINNED, LOCKED}.intersection(_strings(body, "insist")), {scan.findings[i].action for i in chosen}
-        reviewed = scan.planned(chosen)
+        insist, whole = {PINNED, LOCKED, NEEDED}.intersection(_strings(body, "insist")), {scan.findings[i].category == "file" for i in chosen}
+        reviewed = scan.planned(chosen, put)
         steps = ["lists", "check"] if reviewed is None else []
         steps += ["unlock"] if LOCKED in insist and (reviewed is None or reviewed.insist(insist).needs_password) else []
-        steps += ["copy", "change"] if actions - {MOVE} else []
-        steps += ["move"] if MOVE in actions else []
+        steps += ["copy", "change"] if False in whole else []
+        steps += ["move"] if True in whole else []
 
         def work(answer: Callable[..., None], expect: Callable[..., None], **watch: Any) -> None:
-            plan = (scan.plan(chosen, **watch) if reviewed is None else reviewed).insist(insist)
+            plan = (scan.plan(chosen, put, **watch) if reviewed is None else reviewed).insist(insist)
             expect((change.path for change in (*plan.edits, *plan.moves)), (path for path, _ in plan.kept))
             helper = self._permission(scan.root, **watch) if plan.needs_password else None
             with self.server.changing:
                 renewal = _Renewal(scan)
                 outcome = cleaner.apply(plan, helper=helper, then=renewal.look, **watch)
-                scan.reviewed = None  # but not when it was stopped before the first change, because then the user is back at the review
+                scan.forget_review()  # but not when it was stopped before the first change, because then the user is back at the review
                 answer(root=str(scan.root), **outcome.to_dict(), **renewal.take())
                 scan.keep()
 

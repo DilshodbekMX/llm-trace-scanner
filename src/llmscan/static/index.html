@@ -323,7 +323,7 @@
       </dl>
     </section>
     <section>
-      <h3><svg><use href="#i-see"/></svg>Only reported</h3>
+      <h3><svg><use href="#i-see"/></svg>Only reported, until you tick it</h3>
       <dl>
         <div><dt>An AI named as the one who did the work</dt><dd><code>Reviewer: Claude</code> <code>ChatGPT, 2026-01-02</code></dd></div>
         <div><dt>A comment that mentions an AI tool, when nothing in the program has to do with AI</dt><dd><code># ask Claude about the rounding here</code></dd></div>
@@ -335,6 +335,10 @@
 
   <h2>Other words, and other changes</h2>
   <div class="outcomes">
+    <section>
+      <h3><svg><use href="#i-see"/></svg>What is only reported</h3>
+      <p>Tick as many of these results as you like. The review lists their words once, with a field for each: enter other words, leave it empty to remove them, or untick what should stay.</p>
+    </section>
     <section>
       <h3><svg><use href="#i-quote"/></svg>Your own phrases</h3>
       <p>Under Phrases, enter words that every scan of the project should find, and what to put in their place. Cleaning replaces them, or removes them if you enter nothing. The page also lists the phrases the scanner knows by itself.</p>
@@ -353,11 +357,11 @@
   <ul class="safety">
     <li><svg><use href="#i-see"/></svg><p><b>You decide.</b> Scanning only reads. Nothing changes until you have seen the changes and confirmed them.</p></li>
     <li><svg><use href="#i-undo"/></svg><p><b>Everything can be undone.</b> Originals go to <code>.llmscan-backup</code> inside the project before anything is changed. Undo puts them back.</p></li>
-    <li><svg><use href="#i-code"/></svg><p><b>Code keeps working.</b> A Python file is left alone if removing the text would change what the code does. C, Java, JavaScript, HTML, CSS, SQL and similar files are left alone if it would change anything outside of their comments, and JSON files must still be valid.</p></li>
+    <li><svg><use href="#i-code"/></svg><p><b>Code keeps working.</b> A Python file is left alone if removing the text would change what the code does. C, Java, JavaScript, HTML, CSS, SQL and similar files are left alone if it would change anything outside of their comments, and JSON files must still be valid. Words that are only reported and stand outside of comments change only if you allow it in the review. Names in the code, such as <code>import claude</code>, never change.</p></li>
     <li><svg><use href="#i-sum"/></svg><p><b>Checksums stay right.</b> A file is left alone if its checksum is written down in the folder you scan, for example in <code>SHA256SUMS</code>, because changing it would break that check. You can allow it in the review.</p></li>
     <li><svg><use href="#i-lock"/></svg><p><b>Read-only files stay as they are</b> until you allow it. If they belong to somebody else, the system asks for your password in a window of its own or in the terminal. The scanner does not get to see it.</p></li>
-    <li><svg><use href="#i-file"/></svg><p><b>Papers keep their statement.</b> The text of a LaTeX document is only reported. Publishers ask authors to say which AI they used, so that sentence has to stay.</p></li>
-    <li><svg><use href="#i-cut"/></svg><p><b>Patches still apply.</b> They are only reported. Without one of its lines a patch does not apply any more.</p></li>
+    <li><svg><use href="#i-file"/></svg><p><b>Papers keep their statement.</b> Publishers ask authors to say which AI they used. The text of a LaTeX document is only reported, and changes only if you allow it in the review.</p></li>
+    <li><svg><use href="#i-cut"/></svg><p><b>Patches still apply.</b> Without one of its lines a patch does not apply any more. So it is only reported, and changes only if you allow it in the review.</p></li>
     <li><svg><use href="#i-home"/></svg><p><b>Your home folder is never cleaned,</b> because it holds the settings of the AI tools you use.</p></li>
     <li><svg><use href="#i-git"/></svg><p><b>Git history is not rewritten.</b> Commit messages that already exist stay as they are.</p></li>
     <li><svg><use href="#i-system"/></svg><p><b>Nothing leaves this computer.</b> The page can only be opened from here, and nothing is sent anywhere. <span id="kept">The results of the last eight folders are kept in <code></code>, where other users cannot read them, so that you can come back to them without a new scan. The × next to a folder deletes them.</span></p></li>

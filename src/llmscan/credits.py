@@ -243,6 +243,12 @@ _TRIVIAL = re.compile(
     r"outputs?|answers?|suggestions?|here|below|above|this|that|one|it|for\s+(?:me|us)|itself|alone|again|too|lol|\w+ly|"
     r"jan\w*|feb\w*|mar(?:ch)?|apr\w*|may|june?|july?|aug\w*|sep\w*|oct\w*|nov\w*|dec\w*|utc|gmt|am|pm|"
     rf"{uzbek.TRIVIAL})\b|[\s\[\](){{}}>`*\"'_,:;=~|#@+\-\u2013\u2014\u2018\u2019\u201c\u201d\u00ab\u00bb{EMOJI}]+", re.I)
+_MONTH = r"(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug(?:ust)?|sept?(?:ember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)"
+_ONLY_WHO = re.compile(  # a month without a day can be somebody's name
+    rf"(?:{NO_HUMAN}|{_NOBODY})(?!\w)|\d+\.?\s+{_MONTH}(?!\w)|{_MONTH}\s+\d+|<[^>\n]*>|v?\d[\w:./+-]*|"
+    rf"(?:{_AI}|{_MADE}|{_WORKED}|{_WROTE}|{_WITH}|(?:co-?)?(?:author|drafter|reviewer|checker|creator|editor|writer|translator|maintainer|contributor|"
+    r"generator|developer|tester|verifier|annotator)s?|credits?|thanks|by|from|of|and|or|to|on|at|in|as|about|then|also|both|help|assistance|aid|support|"
+    rf"used|asked|we|i|utc|gmt|am|pm|{uzbek.WHO})(?![\w-])|[\W_]+", re.I)
 _ABOUT_AI = re.compile(rf"(?:(?:{_AI}|v?\d[\w.-]*)\b|[\s,;:/])+", re.I)
 
 
@@ -313,6 +319,17 @@ def is_trivial(text: str) -> bool:
     pos = 0
     while pos < len(text):
         m = _TRIVIAL.match(text, pos)
+        if not m:
+            return False
+        pos = m.end()
+    return True
+
+
+def only_says_who(text: str) -> bool:
+    """Whether a credit without its names says nothing else: "written by ... with help from ...", but not "reviewers: Ann and"."""
+    pos = 0
+    while pos < len(text):
+        m = _ONLY_WHO.match(text, pos)
         if not m:
             return False
         pos = m.end()
@@ -458,6 +475,14 @@ _WHO_IT_WAS = re.compile(r"\s*,\s+(?=(?:the|an?|its|our|my)\b)", re.I)
 _SOMEBODY = r"(?-i:[A-Z@][\w.-]*(?:\s+[A-Z][\w.-]*)*|(?:the|an?|my|our|two|three|some|other)\s+[\w-]+|me|myself|others)\b"
 _AND_SOMEBODY = re.compile(rf"\s*,?\s+(?:and|&)\s+(?={_SOMEBODY})|\s*,\s+(?={_SOMEBODY}(?:\s*,\s+{_SOMEBODY})*\s*,?\s+(?:and|&)\s+{_SOMEBODY})", re.I)
 _SEPARATOR = re.compile(r"\s*[,;]\s+(?=[^\s)])")
+JOINS = rf"(?:and|or|nor|&|\+|{uzbek.words('va', 'yoki', 'hamda')})"  # the last name of a list to the others
+_ANYBODY = rf"(?:[*_`~\"'\[]+\w[\w.-]*|(?-i:The|An?|My|Our)\s+[\w-]+|{_SOMEBODY})(?:[*_`~\"'\]]+(?:\([^()\s]*\))?)?"  # also **Ann** and [Ann](ADDRESS)
+_LAST_ONE = re.compile(rf"\s*,?\s+{JOINS}\s+(?={_ANYBODY})", re.I)
+_MORE_OF_THEM = re.compile(rf"\s*,\s+(?={_ANYBODY}(?:\s*,\s+{_ANYBODY})*\s*,?\s+{JOINS}\s+{_ANYBODY})", re.I)
+_ONE_MORE = re.compile(rf"\s*,\s+(?={_ANYBODY})", re.I)
+_AFTER_A_NAME = re.compile(r"(?<![\w.-])(?-i:[A-Z@][\w.-]*|[*_`~\"'\[]+\w[\w.-]*(?:\s+[A-Z][\w.-]*)*)[*_`~\"'\]]*(?:\([^()\s]*\))?(?P<comma>\s*,\s+)$", re.I)  # not "The files, "
+_BEFORE_THE_COMMA = re.compile(r"(?:^|[.!?;:|]|[-*#>]\s)\s*(?:in|on|at|after|before|since|until|during|then|when|once|if|as|while|because|although)\b[^,]*$", re.I)
+_JOINED_TO_A_NAME = re.compile(rf"(?<![\w.-]){_ANYBODY}(?:(?P<joined>\s+{JOINS}\s+)|\s*,\s+{_ANYBODY}(?P<last>\s*,\s+{JOINS}\s+))$", re.I)
 _GOES_ON = re.compile(
     r"\s*(?:$|[.,;:)|\]*]|--+>|\"\"\"|''')|\s+(?:on|at|in|from|for|under|as|with|to|during|after|before|via|using|while|"
     r"when|because|since|which|that|but|and\s+(?:then|later|also|now|not|never|\w+ed|(?:re)?written|(?:re)?built|made|run|sent|put|"
@@ -642,6 +667,53 @@ def _cut_direct(line: str, m: "re.Match[str]", start: int, end: int, following: 
     if line[by - 1:by] == "," and re.match(r"\s*(?:[.,;:)(|]|$)", line[after:]):
         by -= 1
     return by, after  # Downloaded 2026-01-02[ by Claude Code (AI assistant)], git 2.43
+
+
+_LEADS_TO_IT = re.compile(rf"(?:(?<![\w\\-])|(?<=\\[nrt]))(?:(?:\w+-)*by|from|of|{_WITH}|thanks\s+to|courtesy\s+of|in\s+(?:collaboration|cooperation|partnership)\s+with)"
+                          rf"(?:\s*:)?\s+(?:{_HELP})?{_A}$", re.I)
+_UZBEK_PART = re.compile(uzbek.PART, re.I)
+_ITS_PART = re.compile(rf"['\u2019]s\b(?:\s+(?:help|assistance|aid|support)\b)?|\s+(?:help|assistance)\b|\s*<[^<>@\s]+@[^<>\s]+>|{uzbek.PART}", re.I)
+
+
+def with_its_part(line: str, start: int, end: int, floor: int = 0) -> tuple[int, int]:
+    """A name with what only says how it took part: "by NAME", "with the help of NAME (AI assistant)", "NAME tomonidan".
+
+    When it only says whose something is, as in "the NAME session", that stays.
+    """
+    noun = _NOUN.match(line, end)
+    if noun:
+        return start, noun.end()
+    part = _ITS_PART.match(line, end)
+    return with_lead(line, start, floor), _THE_AI.match(line, part.end() if part else end).end()
+
+
+def with_lead(line: str, start: int, floor: int = 0) -> int:
+    """Where the words start that lead to a name: "by", "with the help of"."""
+    lead = _LEADS_TO_IT.search(line, floor, start)
+    return lead.start() if lead else start
+
+
+def among_others(line: str, start: int, end: int, part: int, floor: int = 0) -> Optional[tuple[int, int]]:
+    """One name or more in a list, with what joins them to the others there: "by [NAME and ]Ann", "Ann[ or NAME]", "Ann[, NAME] and Ben".
+
+    What says how they took part ends at "part". In Uzbek that comes after the last name and counts for the others too.
+    """
+    near = max(floor, start - 80)
+    comma, last = _AFTER_A_NAME.search(line, near, start), _LAST_ONE.match(line, part)
+    if comma and _BEFORE_THE_COMMA.search(line[near:comma.start("comma")]):
+        comma = None  # "In May, NAME and Ann"
+    before = end if _UZBEK_PART.match(line, end) else part
+    if comma and last:
+        return comma.start("comma"), part
+    more = last or _MORE_OF_THEM.match(line, part) or "," in line[start:end] and _ONE_MORE.match(line, part)
+    if more:
+        return start, more.end()
+    joined = _JOINED_TO_A_NAME.search(line, near, start)
+    if joined:
+        return joined.start(joined.lastgroup), before
+    if comma and re.search(rf"\s{JOINS}\s", line[start:end], re.I):
+        return comma.start("comma"), before  # with Ann[, NAME and NAME] on 2 May
+    return None
 
 
 def _cut_inside(line: str, start: int, end: int) -> Optional[tuple[int, int]]:

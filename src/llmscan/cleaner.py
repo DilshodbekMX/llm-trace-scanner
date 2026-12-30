@@ -2,7 +2,8 @@
 
 Files and folders are moved to a backup folder and edited files are copied there first, so restore() can undo a
 clean completely. Only files that still look the way they did during the scan are touched, and files whose checksum
-is written down somewhere in the project only when the caller insists.
+is written down somewhere in the project only when the caller insists. What is only reported stays, unless the caller
+picks it, and then other words can take its place.
 """
 
 from __future__ import annotations
@@ -19,7 +20,7 @@ import shutil
 import stat
 import time
 import warnings
-from collections import deque
+from collections import Counter, deque
 from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime
 from pathlib import Path
@@ -27,12 +28,13 @@ from typing import Any, Callable, Collection, Iterable, Mapping, Optional, Seque
 
 from llmscan import as_root, config, unlock
 from llmscan.engine import BACKUP_DIR, Finding, Options, PathMatcher, ScanResult, is_skipped_dir, text_rules
-from llmscan.matcher import JSON, NESTED, Finder, Lines, Match, decode, remove
-from llmscan.rules import MOVE, STRIP, SUGGEST
+from llmscan.matcher import JSON, LATEX, NESTED, PATCHES, Finder, Lines, Match, by_name, changes, decode, in_program, is_name, remove, side_by_side, words_of
+from llmscan.rules import MOVE, REPORT, STRIP, SUGGEST, YOUR_PHRASE
 
 MANIFEST, FILES = "manifest.json", "files"
 PYTHON = frozenset({".py", ".pyi"})
-PINNED, LOCKED = "pinned", "locked"  # why a file is left alone unless the user insists: its checksum is recorded, or it is read-only
+# Why a file is left alone unless the user insists: its checksum is recorded, it is read-only, or it may need the words that are only reported.
+PINNED, LOCKED, NEEDED = "pinned", "locked", "needed"
 
 _CHECKSUM_LIST = re.compile(r"(?:.*[^a-z])?(?:sha-?\d*|md5|b2|check)[_-]?sums?(?:[^a-z].*)?|.*\.(?:sha(?:1|256|512)|md5)", re.I)
 _CHECKSUM = re.compile(rb"(?<![0-9a-fA-F])(?:[0-9a-fA-F]{128}|[0-9a-fA-F]{64}|[0-9a-fA-F]{40}|[0-9a-fA-F]{32})(?![0-9a-fA-F])")
@@ -143,6 +145,7 @@ class Edit:
     after: bytes
     count: int
     lock: Optional[unlock.Lock] = None  # when the user may only read the file
+    names: int = 0  # places that were picked as well, but stay as they are, because they are names in the code or in a link
 
     def diff(self, context: int = 2) -> list[str]:
         """A unified diff without the file header."""
@@ -173,7 +176,7 @@ class Move:
 class Held:
     """A change that is only made when the user insists on it."""
     change: Union[Edit, Move]
-    why: dict[str, str]  # PINNED or LOCKED, and that in words
+    why: dict[str, str]  # PINNED, LOCKED or NEEDED, and that in words
 
 
 @dataclass
@@ -184,6 +187,7 @@ class Plan:
     kept: list[tuple[str, str]] = field(default_factory=list)  # path and the reason it stays as it is
     held: list[Held] = field(default_factory=list)  # those of them that can be changed as well
     all_lists: bool = True  # False when a list of checksums may have been missed
+    words: dict[str, list[int]] = field(default_factory=dict)  # those that are only reported: in how many places and files they are
 
     def __bool__(self) -> bool:
         return bool(self.moves or self.edits)
@@ -192,7 +196,7 @@ class Plan:
         return sum(kind in one.why for one in self.held)
 
     def insist(self, on: Collection[str]) -> "Plan":
-        """The same plan, but without holding back what is PINNED or LOCKED."""
+        """The same plan, but without holding back what is PINNED, LOCKED or NEEDED."""
         held = [Held(one.change, {kind: reason for kind, reason in one.why.items() if kind not in on}) for one in self.held]
         free, reasons = [one.change for one in held if not one.why], {one.change.path: next(iter(one.why.values())) for one in held if one.why}
         paths = {change.path for change in free}
@@ -443,55 +447,145 @@ def encode(text: str, encoding: str) -> bytes:
                          else "the text has a character that cannot be saved") from None
 
 
+_TAG = re.compile(r"<(/?)([a-z][\w:-]*)?[^<>]*>", re.I)
+
+
+def _tags(text: str) -> str:
+    """The tags in a text, without what stands in quotation marks in them."""
+    return re.sub(_QUOTED, "", "".join(m.group() for m in _TAG.finditer(text)))
+
+
+def _is_whole(markup: str) -> bool:
+    """Whether every tag in a part of a page is opened and closed in it: "<b>NAME</b>"."""
+    waiting: list[Optional[str]] = []
+    for m in _TAG.finditer(markup):
+        if not m[1]:
+            waiting.append(m[2])
+        elif not waiting or waiting.pop() != m[2]:
+            return False
+    return not waiting
+
+
 def _breaks_code(suffix: str, text: str, phrases: Sequence[Match]) -> bool:
-    """Whether the phrases of the user are in more than the texts and comments of a program."""
+    """Whether what the user has chosen is in more than the texts and comments of a program."""
     if suffix in _MARKUP:
-        before, after = (re.sub(_QUOTED, "", "".join(re.findall(r"<[^<>]*>", part))) for part in (text, remove(text, phrases, suffix)))
-        return before != after
-    words = [m for m in phrases if " " not in m.rule.words]  # more than one word in code is a text between tags
+        rest, at = [], 0
+        for m in sorted(phrases, key=lambda m: m.start):
+            rest.append(text[at:m.start])
+            at = m.end
+        whole = all(_is_whole(text[m.start:m.end]) for m in phrases)  # a name can go together with the tags around it
+        return not whole or _tags("".join([*rest, text[at:]])) != _tags(remove(text, phrases, suffix))
+    words = [m for m in phrases if " " not in (m.rule.words if m.rule.kind == "phrase" else text[m.start:m.end].strip())]  # more is a text between tags
     return bool(words) and _without_comments(text, suffix, False) != _without_comments(remove(text, words, suffix), suffix, False)
 
 
 def objection(suffix: str, before: bytes, after: bytes, text: str, chosen: Sequence[Match]) -> Optional[str]:
-    """Why an edit must not be made, if it would break the file. The phrases of the user may also be in the strings of a program."""
-    phrases = [m for m in chosen if m.rule.kind == "phrase"]
+    """Why an edit must not be made, if it would break the file.
+
+    The phrases of the user, and what is only reported but was picked by the user, may also be in the strings of a program.
+    """
+    phrases = [m for m in chosen if m.rule.kind == "phrase" or m.action == REPORT]
     if suffix in PYTHON:
         code = _Python(before, after)
-        if code.before is not None and phrases and _Python(before, after, strings=False).same():
-            code = _Python(remove(text, phrases, suffix).encode("utf-8", "replace"), after)
-        if code.before is not None and not code.same():
+        if code.before is not None and not code.same() and not (phrases and _Python(before, after, strings=False).same()
+                                                                and _Python(remove(text, phrases, suffix).encode("utf-8", "replace"), after).same()):
             return "the text is part of the code"
     elif suffix in JSON and _is_json(before) and not _is_json(after):
         return "the file would no longer be valid JSON"
     elif suffix in _COMMENTS:
         # Tracking parameters and invisible characters are taken out of strings as well, but credits only out of comments.
-        expected = remove(text, [m for m in chosen if m.rule.kind not in ("credit", "attribution", "trailer", "statement")], suffix)
+        expected = remove(text, [m for m in chosen if m.action == REPORT or m.rule.kind not in ("credit", "attribution", "trailer", "statement")], suffix)
         if _without_comments(expected, suffix) != _without_comments(decode(after)[0], suffix) or phrases and _breaks_code(suffix, text, phrases):
             return "the text is part of the code"
     return None
 
 
-def _plan_edit(root: Path, rel: str, wanted: list[Finding], finder: Finder, checksums: Mapping[str, str]) -> Held:
-    path = locate(root, rel)
-    if path.is_symlink() or not path.is_file():
-        raise CleanError("no longer there")
-    before = path.read_bytes()
-    suffix = path.suffix.lower()
-    text, matches = finder.find(before, suffix)
-    lines = Lines(text)
-    here = {(m.rule.id, *lines.locate(m.start)): m for m in matches if m.action in (STRIP, SUGGEST)}
-    chosen = []
-    for finding in wanted:
-        match = here.get((finding.id, (finding.line or 0) - 1, (finding.column or 0) - 1))
-        if match is None or match.text[:200] != finding.match:
-            raise CleanError("changed since the scan, scan again")
-        chosen.append(match)
-    after = encode(remove(text, chosen, suffix), decode(before)[1])
-    problem = objection(suffix, before, after, text, chosen)
-    if problem:
-        raise CleanError(problem)
-    edit = Edit(rel, before, after, len(chosen), unlock.lock_of(path))
-    return Held(edit, _reasons(recorded_in(before, checksums), edit.lock))
+def _names_in(data: bytes) -> Optional[list[str]]:
+    """The names of the values in a JSON file, in their order."""
+    names: list[str] = []
+    try:
+        json.loads(data, object_pairs_hook=lambda pairs: names.extend(name for name, _ in pairs))
+    except (ValueError, RecursionError):
+        return None
+    return names
+
+
+def _needed(suffix: str, before: bytes, after: bytes, text: str, reported: Sequence[Match]) -> Optional[str]:
+    """Who may need what is only reported in a file, so that somebody should look at the change first."""
+    if not reported:
+        return None
+    if suffix in LATEX:
+        return "it is a paper, and publishers ask authors to say which AI they used"
+    if suffix in PATCHES:
+        return "it is a patch, and may not apply any more"
+    code = _Python(before, after) if suffix in PYTHON else None
+    if any(in_program(text, m, suffix) for m in reported) or code and code.before is not None and not code.same():
+        return "the words are outside of comments, where a program may need them"
+    if suffix in JSON and _names_in(before) != _names_in(after):
+        return "the words are the name of a value, by which a program may look for it"
+    return None
+
+
+class Picked:
+    """What the user has picked in a file. The file is read once, also when other words are to take the place of those in it."""
+
+    def __init__(self, root: Path, rel: str, wanted: list[Finding], finder: Finder):
+        self.rel, self.path = rel, locate(root, rel)
+        if self.path.is_symlink() or not self.path.is_file():
+            raise CleanError("no longer there")
+        self.before, self.suffix = self.path.read_bytes(), self.path.suffix.lower()
+        self.text, matches = finder.find(self.before, self.suffix)
+        self.cleaned: list[Match] = []
+        self.reported: list[tuple[str, Match]] = []  # with the words that others can take the place of
+        self.names: list[Match] = []  # these stay, because a program works with them, or because they are a part of a link
+        self.last: Optional[tuple[dict, Union[Held, CleanError, None]]] = None  # what was put in, and what came of it
+        lines = Lines(self.text)
+        here: dict[tuple, list[Match]] = {}
+        for m in matches:  # what is only reported is one finding for all of its places in a file
+            here.setdefault((m.rule.id, m.confidence, m.yours) if m.action == REPORT else (m.rule.id, *lines.locate(m.start)), []).append(m)
+        for finding in wanted:
+            place, reported = ((finding.line or 0) - 1, (finding.column or 0) - 1), finding.action == REPORT
+            found = here.get((finding.id, finding.confidence, finding.yours) if reported else (finding.id, *place), [])
+            if len(found) != (finding.count if reported else 1) or found[0].text[:200] != finding.match or lines.locate(found[0].start) != place:
+                raise CleanError("changed since the scan, scan again")
+            if reported:
+                for one in (one for m in found for one in by_name(self.text, m, self.suffix)):
+                    if is_name(self.text, one, self.suffix):
+                        self.names.append(one)
+                    else:
+                        self.reported.append((words_of(self.text, one), one))
+            else:
+                self.cleaned += found
+
+    def edit(self, put: Mapping[str, Optional[str]], checksums: Mapping[str, str]) -> Optional[Held]:
+        """The edit that takes care of all of it. None when the user wants all of these words to stay."""
+        used, last = {words: put.get(words, "") for words, _ in self.reported}, self.last
+        if last is None or last[0] != used:
+            try:
+                last = used, self._edit(used, checksums)
+            except CleanError as e:
+                last = used, e
+            self.last = last
+        if isinstance(last[1], CleanError):
+            raise last[1]
+        return last[1]
+
+    def _edit(self, put: Mapping[str, Optional[str]], checksums: Mapping[str, str]) -> Optional[Held]:
+        wanted = [(m, by) for words, m in self.reported for by in [put[words]] if by is not None]
+        reported = changes(self.text, wanted, self.suffix)
+        chosen = side_by_side(self.text, [*self.cleaned, *reported], self.suffix) if reported else self.cleaned
+        if not chosen:
+            if self.names and not self.reported:
+                in_code = any(in_program(self.text, m, self.suffix) for m in self.names)
+                raise CleanError(f"the text is part of {'the code' if in_code else 'a link or a path'}")
+            return None
+        after = encode(remove(self.text, chosen, self.suffix), decode(self.before)[1])
+        problem = objection(self.suffix, self.before, after, self.text, chosen)
+        if problem:
+            raise CleanError(problem)
+        edit = Edit(self.rel, self.before, after, len(self.cleaned) + len(wanted), unlock.lock_of(self.path), len(self.names))
+        needed = _needed(self.suffix, self.before, after, self.text, reported)
+        return Held(edit, {**({NEEDED: needed} if needed else {}), **_reasons(recorded_in(self.before, checksums), edit.lock)})
 
 
 def size_of(root: Path, rel: str) -> int:
@@ -508,33 +602,44 @@ def _plan_move(root: Path, finding: Finding, paths: PathMatcher, checksums: Mapp
     rule = paths.match(finding.path.rstrip("/"), path.is_dir())
     if not os.path.lexists(path):
         raise CleanError("no longer there")
-    if rule is None or rule.action != MOVE:
+    if rule is None or rule.action not in (MOVE, finding.action):  # what other programs create as well is only reported
         raise CleanError("not something an AI tool creates")
     where = recorded_in(path.read_bytes(), checksums) if checksums and path.is_file() and not path.is_symlink() else None
     move = Move(finding.path, finding.count, unlock.lock_of_move(path))
     return Held(move, _reasons(where, move.lock))
 
 
-def plan(root: Path, findings: Iterable[Finding], options: Options, *, checksums: Optional[Mapping[str, str]] = None, **watch: Any) -> Plan:
+def can_change(finding: Finding) -> bool:
+    """Whether a finding can be cleaned at all.
+
+    The name of a file cannot, and nor can words that the user has put there, or a phrase of the user where it is a name in the code.
+    """
+    return finding.action != REPORT or finding.category != "filename" and not finding.yours and not finding.description.startswith(YOUR_PHRASE)
+
+
+def plan(root: Path, findings: Iterable[Finding], options: Options, *, checksums: Optional[Mapping[str, str]] = None,
+         put: Optional[Mapping[str, Optional[str]]] = None, picked: Optional[dict[str, Picked]] = None, **watch: Any) -> Plan:
     """Work out what cleaning these findings would do, without changing anything.
 
     Files with one of the checksums are held back, and so are files that the user may only read. By default these checksums
     are the ones recorded in the project; pass an empty mapping to clean such files as well. With "on_progress" and
     "cancelled" the caller can watch it and end it.
+    For words that are only reported, "put" says what takes their place: other words, nothing, or None when they are to stay.
+    To do this again for the same findings with other words, pass the same "picked" as before. Then no file is read twice.
     """
     root = Path(root).resolve()
     check_root(root)
     if checksums is None:
         checksums = recorded_checksums(root, **watch)
-    result = Plan(root, all_lists=getattr(checksums, "complete", True))
+    result, picked = Plan(root, all_lists=getattr(checksums, "complete", True)), {} if picked is None else picked
     paths, finder, progress = PathMatcher(), Finder(text_rules(options)), Progress(**watch)
     moves: dict[str, Finding] = {}
     edits: dict[str, list[Finding]] = {}
-    for finding in findings:
-        if finding.action in (STRIP, SUGGEST):
-            edits.setdefault(finding.path, []).append(finding)
-        elif finding.action == MOVE:
+    for finding in filter(can_change, findings):
+        if finding.category == "file":
             moves.setdefault(finding.path, finding)
+        else:
+            edits.setdefault(finding.path, []).append(finding)
 
     sizes = {rel: size_of(root, rel) for rel in (*moves, *edits)}
     progress.begin("check", sizes)
@@ -542,12 +647,21 @@ def plan(root: Path, findings: Iterable[Finding], options: Options, *, checksums
         progress.go_on()
         progress.at(rel)
         try:
-            planned = _plan_move(root, moves[rel], paths, checksums) if rel in moves else _plan_edit(root, rel, edits[rel], finder, checksums)
+            if rel in moves:
+                planned = _plan_move(root, moves[rel], paths, checksums)
+            else:
+                file = picked[rel] = picked.get(rel) or Picked(root, rel, edits[rel], finder)
+                for words, places in Counter(words for words, _ in file.reported).items():
+                    count = result.words.setdefault(words, [0, 0])
+                    count[:] = count[0] + places, count[1] + 1
+                planned = file.edit(put or {}, checksums)
         except (CleanError, OSError) as e:
             result.kept.append((rel, str(e)))
             progress.leave(rel)
             continue
-        if planned.why:
+        if planned is None:
+            progress.finish(rel)
+        elif planned.why:
             result.held.append(planned)
             result.kept.append((rel, next(iter(planned.why.values()))))
             progress.leave(rel)
@@ -824,6 +938,7 @@ def restore(root: Path, backup: str, *, helper: Optional[unlock.Root] = None, th
     return outcome
 
 
-def cleanable(result: ScanResult, sentences: bool = False) -> list[Finding]:
-    """What clean takes care of on its own, and with sentences also what it only does when asked to."""
-    return [f for f in result.findings if f.action in ((MOVE, STRIP, SUGGEST) if sentences else (MOVE, STRIP))]
+def cleanable(result: ScanResult, sentences: bool = False, reported: bool = False) -> list[Finding]:
+    """What clean takes care of on its own, and what it only does when asked to: credits inside sentences, and what is only reported."""
+    actions = {MOVE, STRIP, *([SUGGEST] if sentences else []), *([REPORT] if reported else [])}
+    return [f for f in result.findings if f.action in actions and can_change(f)]

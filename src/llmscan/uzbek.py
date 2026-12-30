@@ -49,7 +49,6 @@ _WAS_MADE = forms("yaratil,yozil,tuzil,yasal,tayyorlan,qilin,ishlab_chiqil,gener
 _LABEL = words("muallif", "hammuallif", "yaratuvchi", "yaratgan", "yaratdi", "yozgan", "yozdi", "tayyorlagan", "tayyorladi", "tekshirgan",
                "tekshirdi", "tuzgan", "tuzdi", "tuzatgan", "tuzatdi", "yangilagan", "yangiladi", "tarjima qilgan", "tarjima qildi")
 
-_OPEN = r"(?<![\w-])[\[`*\"'@]*"
 _CLOSE = r"(?:\s*[\]`*\"'])*(?:\(https?://[^)\n]*\))?"
 _END = rf"(?!\w)(?=\s*(?:$|[^\w \t]|\d|{THINGS}|{words('va', 'uchun')}\b))"  # not "Claude yaratgan xato"
 
@@ -63,6 +62,8 @@ MADE = re.compile(_AFTER, re.I)
 GENERATED = re.compile(rf"{_CLOSE}{_BY_IT}{_GENERATED}{_END}", re.I)
 # Only "made with the help of", which is said about tools.
 HELPED = re.compile(rf"{_CLOSE}(?:{_CASE})?\s+{_HELPED}\s+(?:{_ADVERBS}\s+)*{_WHAT}(?:{_MADE}|{_WAS_MADE}){_END}", re.I)
+# How somebody took part: "NAME tomonidan", "NAME'ning yordamida"
+PART = rf"(?:{_CASE}(?:\s+{_HOW})?|\s+{_HOW})(?!\w)"
 # "NAME yordamida", "NAME javobi" and "NAME'ga rahmat", which are credits when nothing else is said.
 ALONE = re.compile(rf"{_CLOSE}(?:\s+(?:{words('yordamida', 'yordami', 'yordami bilan', 'javobi', 'kodi', 'yechimi', 'taklifi')}|"
                    rf"{words('bergan', 'yozgan', 'taklif qilgan')}\s+{THINGS})|"
@@ -85,5 +86,7 @@ NO_HUMAN = (rf"(?:{_SO_FAR}\s+)?{_WHAT}(?:{_SO_FAR}\s+)?(?:{_NOT_ONE}\s+)?{_HUMA
 LABEL = rf"{_LABEL}{words('i', 'lar', 'lari')}?\s*:\s*|{words('rahmat')}[,:]?\s+"
 SOURCE = rf"{words('manba', 'manbasi')}\s*[:\u2013\u2014-]\s*"
 PEOPLE = words("muallif", "hammuallif", "yaratuvchi", "ishtirokchi")
+# All words that only say how somebody took part
+WHO = rf"(?:{PEOPLE}\w*|{_LABEL}|{_MADE}|{_WAS_MADE}|{_HOW}|{_CASE}|{words('va', 'hamda', 'yoki')})"
 # How a name can go on without an apostrophe: "Claudega", "ChatGPTdan"
 CASE = words("da", "dan", "ning", "ga", "ni")

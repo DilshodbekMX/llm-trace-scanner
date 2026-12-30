@@ -4,7 +4,7 @@ import { $, amount, complain, fill, h, icon, keep, nameOf, notice, pathParts, pl
 import { api, ask, load } from "./api.js";
 import { about, brief, showDetail, showSummary, summary } from "./detail.js";
 import { holdStill, renderFacets, thisFolder, typeChips } from "./facets.js";
-import { EVERY_TYPE, VIEWS, cleanable, filter, filtering, label, onFilter, passes, scan, setFilter, setSure, viewOf, wide } from "./state.js";
+import { EVERY_TYPE, VIEWS, cleanable, filter, filtering, label, onFilter, passes, scan, setFilter, setSure, viewOf, waits, wide } from "./state.js";
 
 const PAGE = 150; // results added to the page at a time
 const FEW = 30; // changed files that are replaced in the list one by one, so that it stays where it is
@@ -16,7 +16,7 @@ const matches = (index) => !scan.hidden.has(index) && Object.values(passes(scan.
 const rowOf = (index) => $("groups").querySelector(`.row[data-index="${index}"]`);
 
 /** Everything that is ticked and passes the filters, whichever view is open. */
-export const chosen = () => [...list.visible.clean, ...list.visible.sentences].filter((index) => !scan.kept.has(index));
+export const chosen = () => Object.values(list.visible).flat().filter((index) => !scan.kept.has(index));
 
 /** How many results of each kind there are, not counting those that only name a tool. */
 export function totals() {
@@ -44,7 +44,7 @@ export function addFindings(found) {
   if (!found.length) return;
   for (const finding of found) {
     const index = scan.findings.push(finding) - 1;
-    if (finding.action === "suggest") scan.kept.add(index);
+    if (waits(finding)) scan.kept.add(index);
     if (matches(index)) list.visible[viewOf(finding)].push(index);
   }
   showResults(true);
@@ -129,8 +129,11 @@ function addRow(index) {
   }
   if (finding.category !== "file" && !group.total) {
     group.total = h("span", { className: "note" });
-    if (cleanable(index)) group.head = h("input", { type: "checkbox", ariaLabel: `Clean ${finding.path}`, onchange: (event) => choose(group.indexes, event.target.checked) });
-    group.node.append(h("header", { className: "filehead" }, group.head, h("h3", { className: "path" }, pathParts(finding.path)), group.total));
+    group.node.append(h("header", { className: "filehead" }, h("h3", { className: "path" }, pathParts(finding.path)), group.total));
+  }
+  if (group.total && !group.head && cleanable(index)) {
+    group.head = h("input", { type: "checkbox", ariaLabel: `Clean ${finding.path}`, onchange: (event) => choose(group.indexes, event.target.checked) });
+    group.node.querySelector(".filehead").prepend(group.head);
   }
   group.indexes.push(index);
   group.node.append(resultRow(index, finding));
@@ -143,9 +146,9 @@ function updateGroup(group) {
   group.node.classList.toggle("single", only); // then the tick at the file is enough
   group.total.textContent = only ? "" : plural(group.indexes.length, "trace");
   if (!group.head) return;
-  const on = group.indexes.filter((index) => !scan.kept.has(index)).length;
+  const all = group.indexes.filter(cleanable), on = all.filter((index) => !scan.kept.has(index)).length;
   group.head.checked = on > 0;
-  group.head.indeterminate = on > 0 && on < group.indexes.length;
+  group.head.indeterminate = on > 0 && on < all.length;
 }
 
 function resultRow(index, f) {
@@ -236,7 +239,7 @@ export function replaceFindings(paths, { found, gone }) {
     if (scan.findings[index] === finding) continue; // nothing has changed about it
     scan.findings[index] = finding;
     scan.hidden.delete(index);
-    if (kept.get(same(finding)) ?? finding.action === "suggest") scan.kept.add(index);
+    if (kept.get(same(finding)) ?? waits(finding)) scan.kept.add(index);
     else scan.kept.delete(index);
   }
 
@@ -326,7 +329,7 @@ export function renderCounts() {
   $("list-title").textContent = VIEWS[filter.view].title;
   $("list-note").textContent = VIEWS[filter.view].note;
 
-  const own = filter.view === "reported" ? [] : shown;
+  const own = shown.filter(cleanable);
   const ticked = own.filter((index) => !scan.kept.has(index)).length;
   $("all").checked = ticked > 0;
   $("all").indeterminate = ticked > 0 && ticked < own.length;

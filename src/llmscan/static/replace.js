@@ -1,7 +1,6 @@
 // Replacing words in many files at once, after a look at what would change.
 
 import { $, amount, complain, h, icon, plural, sentence, split } from "./dom.js";
-import { codeLines } from "./detail.js";
 import { filePaths, openFinding } from "./results.js";
 import { editedFile, fileList, part, tell } from "./review.js";
 import { follow } from "./scan.js";
@@ -86,17 +85,10 @@ function showFiles(kept, same) {
   showCounts();
 }
 
-function changesOf(file, open) {
-  const caution = file.caution && h("span", { className: "caution" }, icon("alert"), sentence(file.caution));
-  const node = editedFile({ ...file, more: file.more ?? 0 }, open && file.more !== null, "place", caution);
-  if (file.more === null) { // there were too many files to send the changes of all
-    node.addEventListener("toggle", async () => {
-      const { files: [now] } = await search([file.path]).catch((error) => { complain(error); return { files: [] }; });
-      if (now) node.querySelector(".code").replaceChildren(...codeLines(now.diff));
-    }, { once: true });
-  }
-  return node;
-}
+const changesOf = (file, open) => editedFile(file, open && file.more !== null, {
+  unit: "place", remark: file.caution && h("span", { className: "caution" }, icon("alert"), sentence(file.caution)),
+  later: async () => (await search([file.path])).files[0],
+});
 
 function showCounts() {
   const chosen = files.filter(isTicked), places = chosen.reduce((sum, { count }) => sum + count, 0);

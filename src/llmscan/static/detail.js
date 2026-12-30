@@ -20,7 +20,10 @@ export const codeLines = (lines) => lines.map(({ kind, line, text, part, also = 
 function effect(f, { refused, lines = [] }) {
   if (refused) return ["see", `Cleaning would leave this file alone: ${refused}.`];
   if (f.yours) return ["see", `Cleaning leaves this alone, because \u201c${f.yours}\u201d is what you put in the place of a phrase of yours.`];
-  if (f.action === "report") return ["see", "Cleaning does not touch this, because your program or your text may need it."];
+  if (f.category === "filename") return ["see", "The name of the file gives it away. The scanner does not rename files."];
+  if (f.stays) return ["see", `This stays, because ${/\.(diff|patch)$/i.test(f.path) ? "a patch may not apply any more after a change" : "a program works with that name"}. You can change it in the editor.`];
+  if (f.action === "report" && f.category === "file") return ["see", "This stays unless you tick it, because other programs use that name as well. Then it goes to the backup."];
+  if (f.action === "report") return ["see", "This stays unless you tick it, because your program or your text may need it. In the review you remove the words or put others in their place."];
   if (f.action === "move") return ["backup", f.path.endsWith("/") ? "The whole folder goes to the backup." : "The file goes to the backup."];
   if (f.action === "suggest") return ["cut", "Only the marked words are cut out, if you tick it."];
   if (f.replacement) return ["swap", `The marked text is replaced with \u201c${f.replacement}\u201d.`];
@@ -30,7 +33,7 @@ function effect(f, { refused, lines = [] }) {
 }
 
 /** What it takes to change a file that is read-only. */
-const unlocking = ({ own, owner }, f) => `The file is read-only${own ? "" : ` and belongs to ${owner}`}. ${f.action === "report" ? "You can still edit it" : "You can still clean or edit it"}${
+const unlocking = ({ own, owner }, f) => `The file is read-only${own ? "" : ` and belongs to ${owner}`}. ${f.stays ? "You can still edit it" : "You can still clean or edit it"}${
   own ? ", but are asked first." : ", and the system asks for your password then."}`;
 
 function content({ files, more, lines, binary, only_name: onlyName }) {

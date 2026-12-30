@@ -7,7 +7,7 @@ export const knownTools = () => info.tools.filter((tool) => tool.id !== "generic
 export const VIEWS = {
   clean: { title: "To clean", icon: "erase", actions: ["move", "strip"], note: "Files go to a backup. Text that credits a tool is removed, and your own phrases are replaced or removed. Untick what you want to keep." },
   sentences: { title: "Inside sentences", icon: "cut", actions: ["suggest"], note: "These sentences credit a tool and also say other things, so none of them is ticked for you. Cleaning cuts out only the tool's name." },
-  reported: { title: "Only reported", icon: "see", actions: ["report"], note: "Cleaning does not touch these, because your program or your text may need them." },
+  reported: { title: "Only reported", icon: "see", actions: ["report"], note: "Your program or your text may need these, so none of them is ticked for you. Tick those that you want to change. In the review you remove the words or put others in their place." },
 };
 export const viewOf = (finding) => Object.keys(VIEWS).find((view) => VIEWS[view].actions.includes(finding.action));
 
@@ -22,12 +22,15 @@ export const fateOf = (finding) => (finding.action === "strip" && finding.replac
 export const scan = {
   id: null, root: "", running: false, stopping: false, ended: Promise.resolve(), summary: "",
   findings: [], // in the order they were found, which is also how the server numbers them
-  kept: new Set(), // numbers the user does not want to clean
+  kept: new Set(), // numbers the user does not want to clean, or has not decided about
   hidden: new Set(), // numbers the user marked as no trace
   opening: false, // it is an earlier scan whose results are shown again
   outdated: false, // the user's phrases have changed since
 };
-export const cleanable = (index) => scan.findings[index].action !== "report";
+/** Whether a result can be ticked. The name of a file stays as it is, and so do the words that the user has put somewhere. */
+export const cleanable = (index) => !scan.findings[index].stays;
+/** Whether nothing happens to a result until the user ticks it. */
+export const waits = ({ action }) => action === "suggest" || action === "report";
 
 const NONE = "No extension", FOLDER = "Folders";
 /** The kind of a file by the end of its name, such as ".md". A number there is a version or a date. */

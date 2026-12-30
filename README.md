@@ -35,7 +35,7 @@ AI coding tools leave things behind in a project: a `CLAUDE.md`, a `.cursor/` fo
 ```
 
 - You see every change before it is made. The originals go to a backup, and **Undo** or `llm-scan restore` puts them back.
-- Your code stays as it is. The last test put 244,276 credits into copies of 48,459 source files, and cleaning damaged none of them.
+- Your code stays as it is. The last test put 245,282 credits into copies of 48,689 source files, and cleaning damaged none of them.
 - It knows 53 tools and models, among them Claude, ChatGPT, Gemini, GitHub Copilot, Cursor, Codex, Grok, DeepSeek and Qwen.
 - You can edit a file, replace words in many files at once, and add phrases of your own.
 - The page, the terminal, a commit hook and a CI job all use the same rules and settings.
@@ -133,7 +133,7 @@ Your results are still there when you come back. Reload the page or click a fold
 | Comments that mention an AI tool in a program that has nothing to do with AI | `# ask Claude about the rounding here` | Only reported |
 | Paths into a tool's settings, chat phrases, placeholders for missing code | `/home/ann/.codex/`, `... rest of the code` | Only reported |
 
-You can add [phrases of your own](#look-for-phrases-of-your-own) to all this.
+What is only reported stays until you tick it. You can then [remove or replace its words](#what-is-only-reported) in all files at once. You can also add [phrases of your own](#look-for-phrases-of-your-own) to all this.
 
 <details>
 <summary>All tools and models</summary>
@@ -156,7 +156,7 @@ It also knows the files that several tools share: `AGENTS.md`, MCP settings, Ser
 
 | Test | Result |
 |---|---|
-| 244,276 credits put into copies of 48,459 source files, then cleaned | 242,573 removed, and the files were the same as before, byte by byte. The other 1,703 were only reported. No file was damaged |
+| 245,282 credits put into copies of 48,689 source files, then cleaned | 243,632 removed, and the files were the same as before, byte by byte. The other 1,650 were only reported. No file was damaged |
 | 51,947 files of other projects: Python packages, several of them made for working with LLMs, C headers and documentation (version 2.1) | 97 results. Cleaning would have changed 11 of them, all correctly: ten `AGENTS.md` files and the comment `# AI-generated module (ChatGPT)`. The other 86 are only shown, and most of them just talk about AI tools |
 | 76 comments and 92 sentences in documents, written after the rules were done | 61 and 51 found on the first try. 68 and 80 now, because some of the wordings were added |
 | Speed | About 1,000 files per second |
@@ -201,10 +201,28 @@ These are left alone:
 - **Code.** Text is only taken out of comments, docstrings and documents, and your own phrases also out of the strings of a program. A Python file stays as it is if the edit would change what the program does. So do C, C#, Java, JavaScript, TypeScript, Go, Rust, PHP, HTML, CSS, SQL and similar files if it would change anything outside of their comments, and JSON files that would no longer be valid.
 - **Files with a recorded checksum**, for example in `SHA256SUMS`, because an edit would break that check. Only lists inside the folder you clean are looked at, so clean the whole project at once. `--pinned` cleans these files anyway.
 - **Files that you can only read**, until you allow it in the review or with `--unlock`. Your own files are made writable for the change and are read-only again after it. If a file belongs to somebody else, such as root, [the system asks for your password](#files-that-belong-to-root).
-- **The text of LaTeX documents.** Publishers ask authors to say which AI they used, so it is only reported. LaTeX comments are cleaned.
-- **Patches**, which no longer apply when a line is missing.
+- **The text of LaTeX documents**, because publishers ask authors to say which AI they used, and **patches**, which no longer apply when a line is missing. Both are only reported, and change only if you [allow it](#what-is-only-reported). LaTeX comments are cleaned.
 - **Files that changed after the scan**, and files behind symbolic links.
 - **Your home folder**, because it holds the settings of the AI tools you use.
+
+### What is only reported
+
+Your program or your text may need these words, so the scanner ticks none of them. To change them, open **Only reported**, tick one result or all of them, and press **Review**. The same words are listed once, however many files they are in. Enter what you want in their place, leave the field empty to remove them, or untick what should stay:
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/reported-dark.webp">
+    <img src="assets/reported-light.webp" width="720" alt="Review of words that are only reported: Ann Lee takes the place of Claude Code, no human has reviewed it is removed, and a program that may need the words is left alone">
+  </picture>
+</p>
+
+Some files are held back even then: programs that have the words outside of their comments, LaTeX documents, patches, and JSON files that use them as a name. **Also change programs, papers and patches** changes those too. Names in the code never change. The same goes for a tool's name inside a link or a file name, such as `https://claude.ai`.
+
+In the terminal, `--reported` removes all these words, and `--needed` adds the files that are held back. To put other words in their place, use `--phrase`. It counts for the whole project, so `Written by Claude Code` becomes `Written by Ann Lee` here instead of being removed:
+
+```bash
+llm-scan clean --reported --phrase "Claude Code=>Ann Lee"
+```
 
 ### Files that belong to root
 
@@ -214,7 +232,7 @@ If you close that window, nothing is changed.
 
 ## Editing and replacing
 
-Sometimes other words are better than none. There are three ways to choose them yourself. All of them keep a backup, and **Undo** puts the originals back.
+Sometimes other words are better than none. There are three ways to choose them yourself, apart from the review of [what is only reported](#what-is-only-reported). All of them keep a backup, and **Undo** puts the originals back.
 
 ### Edit one file
 

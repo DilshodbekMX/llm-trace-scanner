@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterator, Optional
 
 from llmscan import __version__, cleaner, config, engine, git, report, unlock
-from llmscan.cleaner import LOCKED, PINNED
+from llmscan.cleaner import LOCKED, NEEDED, PINNED
 from llmscan.rules import CONFIDENCE, FILENAME_RULES, PATH_RULES, SEVERITY, TEXT_RULES, TOOLS
 
 OK, FOUND, ERROR, STOPPED = 0, 1, 2, 130
@@ -157,7 +157,8 @@ def _print_plan(plan: cleaner.Plan, diffs: bool) -> None:
     if plan.edits:
         print(f"Edited, originals go to the backup ({len(plan.edits):,})")
         for edit in plan.edits:
-            print("  " + "  ".join([report.printable(edit.path), report.plural(edit.count, "trace"), *_lock(edit)]))
+            names = [f"{report.plural(edit.names, 'name')} in code or links {'stays' if edit.names == 1 else 'stay'}"] if edit.names else []
+            print("  " + "  ".join([report.printable(edit.path), report.plural(edit.count, "trace"), *names, *_lock(edit)]))
             if diffs:
                 for line in edit.diff():
                     print("    " + paint(line))
@@ -182,21 +183,27 @@ def cmd_clean(args: argparse.Namespace) -> int:
     cleaner.check_root(root)
     result, options = _scan(args)
     with _watched(changes=False) as watch:
-        plan = cleaner.plan(root, cleaner.cleanable(result, args.sentences), options, checksums={} if args.pinned else None, **watch)
-    plan = plan.insist({*([PINNED] if args.pinned else []), *([LOCKED] if args.unlock else [])})
+        plan = cleaner.plan(root, cleaner.cleanable(result, args.sentences, args.reported), options, checksums={} if args.pinned else None, **watch)
+    plan = plan.insist({*([PINNED] if args.pinned else []), *([LOCKED] if args.unlock else []), *([NEEDED] if args.needed else [])})
     _print_plan(plan, diffs=args.dry_run)
-    pinned, locked = plan.count_held(PINNED), plan.count_held(LOCKED)
+    pinned, locked, needed = map(plan.count_held, (PINNED, LOCKED, NEEDED))
     if pinned:
         print(f"{report.plural(pinned, 'file')} left alone because changing them breaks a checksum that is written down. "
               "Add --pinned to clean them anyway.\n")
     if locked:
         password = " The system will ask for your password." if plan.insist({PINNED, LOCKED}).needs_password else ""
         print(f"{report.plural(locked, 'item')} left alone because you can only read them. Add --unlock to clean them anyway.{password}\n")
+    if needed:
+        print(f"{report.plural(needed, 'file')} left alone because a program, a paper or a patch may need the words. "
+              "Add --needed to change them anyway, and --dry-run to look at the changes first.\n")
     if plan and not plan.all_lists:
         print("The project is too large to look for recorded checksums in all of it, so these changes may break one.\n")
     inside = 0 if args.sentences else len(cleaner.cleanable(result, True)) - len(cleaner.cleanable(result))
     if inside:
         print(f"{report.plural(inside, 'credit')} inside longer sentences left alone. Add --sentences to cut the tool out of them.\n")
+    only = 0 if args.reported else len(cleaner.cleanable(result, reported=True)) - len(cleaner.cleanable(result))
+    if only:
+        print(f"{report.plural(only, 'result')} left alone because your program or your text may need the words. Add --reported to take them out as well.\n")
     if not plan:
         print("Nothing to clean.")
         return OK
@@ -337,6 +344,8 @@ def build_parser() -> argparse.ArgumentParser:
     clean = command("clean", cmd_clean, "Move AI files to a backup and remove AI text from the rest.")
     clean.add_argument("--dry-run", action="store_true", help="show every change without making it")
     clean.add_argument("--sentences", action="store_true", help="also cut the tool's name out of sentences that say other things too")
+    clean.add_argument("--reported", action="store_true", help="also take out the words that are only reported; to put others in their place, use --phrase")
+    clean.add_argument("--needed", action="store_true", help="with --reported, also change programs, papers and patches that may need the words")
     clean.add_argument("--pinned", action="store_true", help="also change files whose checksum is recorded in the project")
     clean.add_argument("--unlock", action="store_true", help="also change files that you can only read; if they belong to somebody else, the system asks for your password")
     clean.add_argument("-y", "--yes", action="store_true", help="do not ask first")

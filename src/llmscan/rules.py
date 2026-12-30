@@ -427,7 +427,7 @@ def _build_text_rules() -> tuple[TextRule, ...]:
         folders = "|".join(re.escape(p.rstrip("/")) for p in t.paths if p.startswith(".") and p.endswith("/"))
         if folders:
             rules.append(TextRule(f"{t.id}-home-path", t.id, f"Path into the {t.label} folder of somebody's computer",
-                                  re.compile(rf"(?:[/\\]+(?:home|Users)[/\\]+[^/\\\s\"'`<>$]+|/root)[/\\]+(?:{folders})(?![\w.-])[^\s\"'`<>()\[\]{{}},;]*"),
+                                  re.compile(rf"(?P<name>(?:[/\\]+(?:home|Users)[/\\]+[^/\\\s\"'`<>$]+|/root)[/\\]+(?:{folders}))(?![\w.-])[^\s\"'`<>()\[\]{{}},;]*"),
                                   tuple(p.rstrip("/") for p in t.paths if p.startswith(".") and p.endswith("/")), "span", HIGH, REPORT))
         if t.models:
             rules.append(TextRule(f"{t.id}-model-id", t.id, f"{t.label} model name",
@@ -452,15 +452,20 @@ def _pattern(words: str, exact: bool = False) -> "re.Pattern[str]":
     return re.compile(f"{start}{text}{end}", 0 if exact else re.I)
 
 
+YOUR_PHRASE = "Your phrase"  # how the description of such a rule starts, and that of what it finds
+
+
 def phrase(words: str, by: str = "", exact: bool = False, id: str = "phrase") -> Phrase:
     """The rule for words that the user has entered."""
     words = " ".join(words.split())
     longest = max(re.findall(r"[^\W_]+", words) or [words], key=len).lower()
     shown = words if len(words) < 60 else words[:50].rstrip() + "\u2026"
-    return Phrase(id, "custom", f"Your phrase \u201c{shown}\u201d", _pattern(words, exact), (longest,), "phrase", HIGH, STRIP,
+    return Phrase(id, "custom", f"{YOUR_PHRASE} \u201c{shown}\u201d", _pattern(words, exact), (longest,), "phrase", HIGH, STRIP,
                   min(len(words.split()), 4), words, by, _pattern(by, exact) if by.strip() else None, exact)
 
 
+_STEP = r"[^\s\"'`<>()\[\]{},;\\/]+"  # of a path
+_INSIDE = r"/(?:scratchpad|tasks)(?![\w.-])"  # such a session folder
 _TURN = r"turn\d+(?:search|news|view|image|file|fetch|forecast|sports|finance|academia|product|map|reddit|youtube)\d+"
 
 _SPECIAL: tuple[TextRule, ...] = (
@@ -491,7 +496,8 @@ _SPECIAL: tuple[TextRule, ...] = (
     _rule("perplexity-upload-url", "perplexity", "Expiring Perplexity upload link",
           r"https?://ppl-ai-file-upload\.[^\s)\]\"'>]+", ("ppl-ai-file-upload.",)),
     _rule("claude-session-path", "claude", "Path into the temporary folder of a Claude Code session",
-          r"(?<![\w.-])(?:/private)?/tmp/claude-[\w-]+(?:/[^\s\"'`<>()\[\]{},;\\]*)?", ("/tmp/claude-",)),
+          rf"(?<![\w.-])(?P<name>(?:/private)?/tmp/claude-[\w-]+(?:/(?P<inner>(?:{_STEP}/){{0,2}}?{_STEP}(?={_INSIDE})|-{_STEP}(?:/[0-9a-f]{{8}}-[0-9a-f-]{{27}})?)"
+          rf"(?:{_INSIDE})?)?)(?:/[^\s\"'`<>()\[\]{{}},;\\]*)?", ("/tmp/claude-",)),
     _rule("claude-markup", "claude", "Claude markup",
           r"</?(?:antml:[\w-]+|antartifact|antthinking)\b[^>\n]*>", ("antml:", "antartifact", "antthinking")),
     _rule("lovable-tagger", "lovable", "Lovable build plugin", r"\blovable-tagger\b", ("lovable-tagger",)),
@@ -538,8 +544,8 @@ _SPECIAL: tuple[TextRule, ...] = (
     _rule("ai-refusal", "generic", "Chat answer pasted into the file",
           r"\bas an ai(?:\s+language)?\s+model\b,?\s+i\b", ("as an ai",)),
     _rule("chat-opener", "generic", "Chat answer pasted into the file",
-          r"^[ \t]*(?:[#/*>-]+[ \t]*)?(?:certainly|absolutely|sure|of course|great question)[!,.][ \t]+"
-          r"(?:here(?:['\u2019]?s| is| are)|i['\u2019]?ll\b|i can\b|let me\b|let['\u2019]?s\b)",
+          r"^[ \t]*(?:[#/*>-]+[ \t]*)?(?P<name>(?:certainly|absolutely|sure|of course|great question)[!,.][ \t]+"
+          r"(?:here(?:['\u2019]?s| is| are)|i['\u2019]?ll\b|i can\b|let me\b|let['\u2019]?s\b))",
           ("certainly", "absolutely", "sure", "of course", "great question"), MEDIUM, flags=re.I | re.M),
     _rule("special-token", "generic", "Model control token",
           r"<\|(?:im_start|im_end|endoftext|fim_(?:prefix|middle|suffix|begin|hole|end)|begin_of_text|end_of_text|"
