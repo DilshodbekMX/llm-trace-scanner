@@ -173,6 +173,17 @@ python3 tests/roundtrip.py my-project
 
 You can review every change first: on the page as a diff of each file, in the terminal with `--dry-run`. Before anything is changed, the originals go to `.llmscan-backup` inside the project. **Undo** or `llm-scan restore` puts them back.
 
+In a large project this takes a while. A window shows how far it is, in total and in every folder, and the terminal has a bar. Yellow is what is still to be cleaned:
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/progress-dark.webp">
+    <img src="assets/progress-light.webp" width="600" alt="Cleaning at 54 percent: a ring that is a little more than half grey, the steps, and one bar for each folder with the number of cleaned files">
+  </picture>
+</p>
+
+**Stop**, or <kbd>Ctrl</kbd> <kbd>C</kbd> in the terminal, ends it after the file that it is at. What is cleaned by then stays cleaned. You can undo that, or clean the rest later.
+
 > [!IMPORTANT]
 > Some places expect you to say that you used AI, for example journals, courses and some open source projects. Check their rules before you remove such a note. A note that no human has checked something warns whoever reads it next. Taking it away does not check anything, so read the text first.
 
@@ -189,10 +200,17 @@ These are left alone:
 
 - **Code.** Text is only taken out of comments, docstrings and documents, and your own phrases also out of the strings of a program. A Python file stays as it is if the edit would change what the program does. So do C, C#, Java, JavaScript, TypeScript, Go, Rust, PHP, HTML, CSS, SQL and similar files if it would change anything outside of their comments, and JSON files that would no longer be valid.
 - **Files with a recorded checksum**, for example in `SHA256SUMS`, because an edit would break that check. Only lists inside the folder you clean are looked at, so clean the whole project at once. `--pinned` cleans these files anyway.
+- **Files that you can only read**, until you allow it in the review or with `--unlock`. Your own files are made writable for the change and are read-only again after it. If a file belongs to somebody else, such as root, [the system asks for your password](#files-that-belong-to-root).
 - **The text of LaTeX documents.** Publishers ask authors to say which AI they used, so it is only reported. LaTeX comments are cleaned.
 - **Patches**, which no longer apply when a line is missing.
 - **Files that changed after the scan**, and files behind symbolic links.
 - **Your home folder**, because it holds the settings of the AI tools you use.
+
+### Files that belong to root
+
+The scanner never asks for a password itself and does not get to see it. The system asks for it, in a window of its own (`pkexec`) or in the terminal (`sudo`). If you give it, one small program runs as root: [`as_root.py`](src/llmscan/as_root.py), about 130 lines. It can change and move files inside the folder that you clean and nowhere else, and it follows no links. It ends together with the scanner, or when there was nothing to do for five minutes.
+
+If you close that window, nothing is changed.
 
 ## Editing and replacing
 
@@ -200,7 +218,7 @@ Sometimes other words are better than none. There are three ways to choose them 
 
 ### Edit one file
 
-**Edit** or <kbd>E</kbd> opens the file of a result with all its traces marked. <kbd>F8</kbd> goes to the next one, **Remove** takes it out as cleaning would, and **Changes** shows what is different before you save. If a JSON or Python file has a mistake after the edit, it says where.
+**Edit** or <kbd>E</kbd> opens the file of a result with all its traces marked. <kbd>F8</kbd> goes to the next one, **Remove** takes it out as cleaning would, and **Changes** shows what is different before you save. If a JSON or Python file has a mistake after the edit, it says where. A read-only file can be saved too, after you confirm it.
 
 <p align="center">
   <picture>
@@ -211,7 +229,7 @@ Sometimes other words are better than none. There are three ways to choose them 
 
 ### Replace words in many files
 
-**Replace** puts other words in the place of the same words in all files with results. You see the changes in every file first. Files are not ticked if the words are part of the code, or if it is a LaTeX document, a patch or a file with a recorded checksum.
+**Replace** puts other words in the place of the same words in all files with results. You see the changes in every file first. Files are not ticked if the words are part of the code, or if it is a LaTeX document, a patch, a read-only file or one with a recorded checksum.
 
 <p align="center">
   <picture>
@@ -373,6 +391,7 @@ python3 -m unittest
 | `engine.py` | Walks through a project |
 | `cleaner.py` | Backup, cleaning and undo |
 | `editing.py` | Editing a file on the page, and replacing words in many |
+| `unlock.py`, `as_root.py` | Changing files that are read-only |
 | `cli.py`, `server.py`, `static/` | The command and the page |
 | `saved.py` | The results of the last scans, for the page |
 | `config.py`, `gitignore.py`, `git.py`, `report.py` | Settings, ignore rules, changed files, output formats |

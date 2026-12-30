@@ -8,6 +8,7 @@ is written down somewhere in the project only when the caller insists.
 from __future__ import annotations
 
 import ast
+import contextlib
 import difflib
 import hashlib
 import itertools
@@ -15,21 +16,23 @@ import json
 import os
 import re
 import shutil
+import stat
 import time
 import warnings
 from collections import deque
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime
 from pathlib import Path
-from typing import Iterable, Mapping, Optional, Sequence
+from typing import Any, Callable, Collection, Iterable, Mapping, Optional, Sequence, Union
 
-from llmscan import config
+from llmscan import as_root, config, unlock
 from llmscan.engine import BACKUP_DIR, Finding, Options, PathMatcher, ScanResult, is_skipped_dir, text_rules
 from llmscan.matcher import JSON, NESTED, Finder, Lines, Match, decode, remove
 from llmscan.rules import MOVE, STRIP, SUGGEST
 
-MANIFEST = "manifest.json"
+MANIFEST, FILES = "manifest.json", "files"
 PYTHON = frozenset({".py", ".pyi"})
+PINNED, LOCKED = "pinned", "locked"  # why a file is left alone unless the user insists: its checksum is recorded, or it is read-only
 
 _CHECKSUM_LIST = re.compile(r"(?:.*[^a-z])?(?:sha-?\d*|md5|b2|check)[_-]?sums?(?:[^a-z].*)?|.*\.(?:sha(?:1|256|512)|md5)", re.I)
 _CHECKSUM = re.compile(rb"(?<![0-9a-fA-F])(?:[0-9a-fA-F]{128}|[0-9a-fA-F]{64}|[0-9a-fA-F]{40}|[0-9a-fA-F]{32})(?![0-9a-fA-F])")
@@ -41,8 +44,82 @@ class CleanError(RuntimeError):
     pass
 
 
-class _Pinned(CleanError):
-    pass
+class Stopped(Exception):
+    """Somebody did not want to wait for it. Nothing has been changed."""
+
+
+class Progress:
+    """How far some work on many files is, and whether it should stop.
+
+    It is told at the start and the end of every step, and in between not more than ten times a second. What comes after a
+    file was changed is done for some files at a time, and only then do they count as ready.
+    """
+
+    PAUSE = 0.1  # seconds
+    AT_ONCE = 50, 250_000  # files and bytes
+    OPENING = 2000  # bytes that can be read in the time that it takes to open a file
+
+    def __init__(self, on_progress: Optional[Callable[[dict], None]] = None, cancelled: Optional[Callable[[], bool]] = None,
+                 then: Optional[Callable[[list[str]], None]] = None):
+        self.on_progress, self.cancelled, self.then = on_progress, cancelled, then
+
+    def begin(self, step: str, sizes: Optional[Mapping[str, int]] = None) -> None:
+        """Start a step with these files, or one of which nobody knows how long it takes."""
+        self.step, self.sizes, self.path = step, sizes, ""
+        self.whole = sum(sizes.values()) + len(sizes) * self.OPENING if sizes else 0
+        self.done = self.files_done = 0
+        self.ready: list[str] = []  # since the last time it was told
+        self.kept: list[str] = []
+        self.waiting: list[str] = []  # for what comes after
+        self.tell()
+
+    def stopped(self) -> bool:
+        return self.cancelled is not None and self.cancelled()
+
+    def go_on(self) -> None:
+        if self.stopped():
+            raise Stopped
+
+    def at(self, path: str) -> None:
+        """This file is next."""
+        self.path = path
+        if time.monotonic() - self.told >= self.PAUSE:
+            self.tell()
+
+    def leave(self, path: str) -> None:
+        """This file stays as it is."""
+        self.kept.append(path)
+        self._count([path])
+
+    def finish(self, path: str) -> None:
+        """This file is done, apart from what comes after."""
+        self.waiting.append(path)
+        files, size = self.AT_ONCE
+        if not self.then or len(self.waiting) >= files or sum(self.sizes[path] for path in self.waiting) >= size:
+            self._after()
+
+    def end(self) -> None:
+        self._after()
+        self.tell()
+
+    def _after(self) -> None:
+        if self.waiting and self.then:
+            self.then(self.waiting)
+        self.ready += self.waiting
+        self._count(self.waiting)
+        self.waiting = []
+
+    def _count(self, paths: list[str]) -> None:
+        self.files_done += len(paths)
+        self.done += sum(self.sizes[path] + self.OPENING for path in paths)
+
+    def tell(self) -> None:
+        self.told = time.monotonic()
+        if self.on_progress and self.sizes != {}:
+            with contextlib.suppress(OSError):  # the work goes on when nobody can see it any more
+                self.on_progress({"step": self.step, "path": self.path, "share": self.done / self.whole if self.whole else None,
+                                  "files_done": self.files_done, "files_listed": len(self.sizes or ()), "ready": self.ready, "kept": self.kept})
+        self.ready, self.kept = [], []
 
 
 class Checksums(dict):
@@ -65,6 +142,7 @@ class Edit:
     before: bytes
     after: bytes
     count: int
+    lock: Optional[unlock.Lock] = None  # when the user may only read the file
 
     def diff(self, context: int = 2) -> list[str]:
         """A unified diff without the file header."""
@@ -88,6 +166,14 @@ class Edit:
 class Move:
     path: str
     files: int
+    lock: Optional[unlock.Lock] = None  # when the user may not take it out of its folder
+
+
+@dataclass
+class Held:
+    """A change that is only made when the user insists on it."""
+    change: Union[Edit, Move]
+    why: dict[str, str]  # PINNED or LOCKED, and that in words
 
 
 @dataclass
@@ -96,11 +182,27 @@ class Plan:
     moves: list[Move] = field(default_factory=list)
     edits: list[Edit] = field(default_factory=list)
     kept: list[tuple[str, str]] = field(default_factory=list)  # path and the reason it stays as it is
-    pinned: int = 0  # how many of those stay because of their checksum
+    held: list[Held] = field(default_factory=list)  # those of them that can be changed as well
     all_lists: bool = True  # False when a list of checksums may have been missed
 
     def __bool__(self) -> bool:
         return bool(self.moves or self.edits)
+
+    def count_held(self, kind: str) -> int:
+        return sum(kind in one.why for one in self.held)
+
+    def insist(self, on: Collection[str]) -> "Plan":
+        """The same plan, but without holding back what is PINNED or LOCKED."""
+        held = [Held(one.change, {kind: reason for kind, reason in one.why.items() if kind not in on}) for one in self.held]
+        free, reasons = [one.change for one in held if not one.why], {one.change.path: next(iter(one.why.values())) for one in held if one.why}
+        paths = {change.path for change in free}
+        return replace(self, moves=self.moves + [change for change in free if isinstance(change, Move)], edits=self.edits + [change for change in free if isinstance(change, Edit)],
+                       kept=[(path, reasons.get(path, reason)) for path, reason in self.kept if path not in paths], held=[one for one in held if one.why])
+
+    @property
+    def needs_password(self) -> bool:
+        """Whether there are files of somebody else among those that change."""
+        return any(change.lock and not change.lock.own for change in (*self.edits, *self.moves))
 
 
 @dataclass
@@ -109,6 +211,7 @@ class Outcome:
     moved: list[str] = field(default_factory=list)
     edited: list[str] = field(default_factory=list)
     kept: list[tuple[str, str]] = field(default_factory=list)
+    stopped: bool = False  # before the end, so that the other files are as they were
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -150,19 +253,24 @@ def locate(root: Path, rel: str) -> Path:
     return path / parts[-1]
 
 
-def recorded_checksums(root: Path, seconds: float = 20.0) -> Checksums:
+def recorded_checksums(root: Path, seconds: float = 20.0, **watch: Any) -> Checksums:
     """Find the checksums in lists such as SHA256SUMS, also in folders that a scan leaves out.
 
     Nothing outside of the root is read. The folders closest to it come first, in case the time is not enough for all.
     """
-    found = Checksums()
+    found, progress = Checksums(), Progress(**watch)
     root = Path(root).resolve()
     folders, until = deque([str(root)]), time.monotonic() + seconds
+    progress.begin("lists")
     while folders:
         if time.monotonic() > until:
             found.complete = False
             break
-        folders += _read_lists(folders.popleft(), root, found)
+        progress.go_on()
+        folder = folders.popleft()
+        inside = folder[len(str(root)) + 1:]
+        progress.at(inside and inside + "/")
+        folders += _read_lists(folder, root, found)
     return found
 
 
@@ -204,29 +312,78 @@ def recorded_in(data: bytes, checksums: Mapping[str, str]) -> Optional[str]:
     return next(filter(None, (checksums.get(hashlib.new(kind, data).hexdigest()) for kind in kinds)), None)
 
 
-def _check_not_pinned(data: bytes, checksums: Mapping[str, str]) -> None:
-    where = recorded_in(data, checksums)
-    if where:
-        raise _Pinned(f"its checksum is recorded in {where}")
+def _reasons(where: Optional[str], lock: Optional[unlock.Lock]) -> dict[str, str]:
+    """Why a change should not be made just like that."""
+    return {**({PINNED: f"its checksum is recorded in {where}"} if where else {}), **({LOCKED: str(lock)} if lock else {})}
 
 
-def _code(source: bytes, strings: bool = True) -> Optional[str]:
-    """What a Python file does, leaving out docstrings and comments, and all other strings if asked to. None when it cannot be parsed."""
+def _parsed(source: bytes) -> Optional[ast.Module]:
     try:
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")
-            tree = ast.parse(source)
+            return ast.parse(source)
     except (SyntaxError, ValueError, RecursionError, MemoryError):
         return None
-    for node in ast.walk(tree):
-        body = getattr(node, "body", None)
-        if isinstance(body, list):  # a string on its own does nothing, wherever it stands
-            body[:] = [n for n in body if not (isinstance(n, ast.Expr) and isinstance(n.value, ast.Constant) and isinstance(n.value.value, str))]
-        if not strings and isinstance(node, ast.JoinedStr):
-            node.values[:] = [value for value in node.values if not isinstance(value, ast.Constant)]
-        elif not strings and isinstance(node, ast.Constant) and isinstance(node.value, (str, bytes)):
-            node.value = ""
-    return ast.dump(tree)
+
+
+class _Python:
+    """Compares a Python file before and after an edit.
+
+    Most of it stays the same in an edit, and statements with the same text need not be looked into. That saves nearly all of the time.
+    """
+
+    BLOCKS = frozenset({"body", "orelse", "finalbody", "handlers", "cases"})
+
+    def __init__(self, before: bytes, after: bytes, strings: bool = True):
+        self.before, self.after = _parsed(before), _parsed(after)
+        self.lines, self.strings = (before.splitlines(), after.splitlines()), strings
+
+    def same(self) -> bool:
+        """Whether it does the same, leaving out docstrings and comments, and all other strings if asked to."""
+        try:
+            return self.after is not None and self._alike(self.before, self.after)
+        except RecursionError:
+            return False
+
+    def _alike(self, a: Any, b: Any) -> bool:
+        if type(a) is not type(b):
+            return False
+        if self._place(a, 0) == self._place(b, 1) is not None:
+            return True
+        for name in a._fields:
+            x, y = getattr(a, name, None), getattr(b, name, None)
+            if name in self.BLOCKS and isinstance(x, list):
+                if name == "body":
+                    x, y = self._doing(x), self._doing(y)
+                if len(x) != len(y) or not all(map(self._alike, x, y)):
+                    return False
+            elif self._dump(x) != self._dump(y):
+                return False
+        return True
+
+    def _place(self, node: Any, version: int) -> Optional[tuple]:
+        """The whole lines of a statement, and where it starts and ends in them."""
+        if not hasattr(node, "end_lineno"):
+            return None
+        first = min([node.lineno, *(decorator.lineno for decorator in getattr(node, "decorator_list", ()))])
+        return node.col_offset, node.end_col_offset, self.lines[version][first - 1:node.end_lineno]
+
+    @staticmethod
+    def _doing(body: list) -> list:
+        """The statements without strings on their own, which do nothing wherever they stand."""
+        return [n for n in body if not (isinstance(n, ast.Expr) and isinstance(n.value, ast.Constant) and isinstance(n.value.value, str))]
+
+    def _dump(self, value: Any) -> Any:
+        if isinstance(value, list):
+            return [self._dump(one) for one in value]
+        if not isinstance(value, ast.AST):
+            return repr(value)
+        for node in ast.walk(value) if not self.strings else ():
+            if isinstance(node, ast.JoinedStr):
+                node.values[:] = [part for part in node.values if not isinstance(part, ast.Constant)]
+            elif isinstance(node, ast.Constant) and isinstance(node.value, (str, bytes)):
+                node.value = ""
+        return ast.dump(value)
 
 
 _QUOTED = r""""(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'"""
@@ -299,10 +456,10 @@ def objection(suffix: str, before: bytes, after: bytes, text: str, chosen: Seque
     """Why an edit must not be made, if it would break the file. The phrases of the user may also be in the strings of a program."""
     phrases = [m for m in chosen if m.rule.kind == "phrase"]
     if suffix in PYTHON:
-        code = _code(before)
-        if code is not None and phrases and _code(before, strings=False) == _code(after, strings=False):
-            code = _code(remove(text, phrases, suffix).encode("utf-8", "replace"))
-        if code is not None and _code(after) != code:
+        code = _Python(before, after)
+        if code.before is not None and phrases and _Python(before, after, strings=False).same():
+            code = _Python(remove(text, phrases, suffix).encode("utf-8", "replace"), after)
+        if code.before is not None and not code.same():
             return "the text is part of the code"
     elif suffix in JSON and _is_json(before) and not _is_json(after):
         return "the file would no longer be valid JSON"
@@ -314,7 +471,7 @@ def objection(suffix: str, before: bytes, after: bytes, text: str, chosen: Seque
     return None
 
 
-def _plan_edit(root: Path, rel: str, wanted: list[Finding], finder: Finder, checksums: Mapping[str, str]) -> Edit:
+def _plan_edit(root: Path, rel: str, wanted: list[Finding], finder: Finder, checksums: Mapping[str, str]) -> Held:
     path = locate(root, rel)
     if path.is_symlink() or not path.is_file():
         raise CleanError("no longer there")
@@ -333,52 +490,71 @@ def _plan_edit(root: Path, rel: str, wanted: list[Finding], finder: Finder, chec
     problem = objection(suffix, before, after, text, chosen)
     if problem:
         raise CleanError(problem)
-    if not os.access(path, os.W_OK):
-        raise CleanError("read-only")
-    _check_not_pinned(before, checksums)
-    return Edit(rel, before, after, len(chosen))
+    edit = Edit(rel, before, after, len(chosen), unlock.lock_of(path))
+    return Held(edit, _reasons(recorded_in(before, checksums), edit.lock))
 
 
-def plan(root: Path, findings: Iterable[Finding], options: Options, *, checksums: Optional[Mapping[str, str]] = None) -> Plan:
+def size_of(root: Path, rel: str) -> int:
+    """For the progress only. The file may not be there any more."""
+    try:
+        got = os.lstat(root / rel)
+        return got.st_size if stat.S_ISREG(got.st_mode) else 0
+    except OSError:
+        return 0
+
+
+def _plan_move(root: Path, finding: Finding, paths: PathMatcher, checksums: Mapping[str, str]) -> Held:
+    path = locate(root, finding.path)
+    rule = paths.match(finding.path.rstrip("/"), path.is_dir())
+    if not os.path.lexists(path):
+        raise CleanError("no longer there")
+    if rule is None or rule.action != MOVE:
+        raise CleanError("not something an AI tool creates")
+    where = recorded_in(path.read_bytes(), checksums) if checksums and path.is_file() and not path.is_symlink() else None
+    move = Move(finding.path, finding.count, unlock.lock_of_move(path))
+    return Held(move, _reasons(where, move.lock))
+
+
+def plan(root: Path, findings: Iterable[Finding], options: Options, *, checksums: Optional[Mapping[str, str]] = None, **watch: Any) -> Plan:
     """Work out what cleaning these findings would do, without changing anything.
 
-    Files with one of the checksums stay as they are. By default these are the ones recorded in the project; pass an
-    empty mapping to clean such files as well.
+    Files with one of the checksums are held back, and so are files that the user may only read. By default these checksums
+    are the ones recorded in the project; pass an empty mapping to clean such files as well. With "on_progress" and
+    "cancelled" the caller can watch it and end it.
     """
     root = Path(root).resolve()
     check_root(root)
     if checksums is None:
-        checksums = recorded_checksums(root)
+        checksums = recorded_checksums(root, **watch)
     result = Plan(root, all_lists=getattr(checksums, "complete", True))
-    paths = PathMatcher()
-    finder = Finder(text_rules(options))
+    paths, finder, progress = PathMatcher(), Finder(text_rules(options)), Progress(**watch)
+    moves: dict[str, Finding] = {}
     edits: dict[str, list[Finding]] = {}
-    seen = set()
     for finding in findings:
         if finding.action in (STRIP, SUGGEST):
             edits.setdefault(finding.path, []).append(finding)
-        elif finding.action == MOVE and finding.path not in seen:
-            seen.add(finding.path)
-            try:
-                path = locate(root, finding.path)
-                rel = finding.path.rstrip("/")
-                rule = paths.match(rel, path.is_dir())
-                if not os.path.lexists(path):
-                    raise CleanError("no longer there")
-                if rule is None or rule.action != MOVE:
-                    raise CleanError("not something an AI tool creates")
-                if checksums and path.is_file() and not path.is_symlink():
-                    _check_not_pinned(path.read_bytes(), checksums)
-                result.moves.append(Move(finding.path, finding.count))
-            except (CleanError, OSError) as e:
-                result.kept.append((finding.path, str(e)))
-                result.pinned += isinstance(e, _Pinned)
-    for rel, wanted in edits.items():
+        elif finding.action == MOVE:
+            moves.setdefault(finding.path, finding)
+
+    sizes = {rel: size_of(root, rel) for rel in (*moves, *edits)}
+    progress.begin("check", sizes)
+    for rel in sizes:
+        progress.go_on()
+        progress.at(rel)
         try:
-            result.edits.append(_plan_edit(root, rel, wanted, finder, checksums))
+            planned = _plan_move(root, moves[rel], paths, checksums) if rel in moves else _plan_edit(root, rel, edits[rel], finder, checksums)
         except (CleanError, OSError) as e:
             result.kept.append((rel, str(e)))
-            result.pinned += isinstance(e, _Pinned)
+            progress.leave(rel)
+            continue
+        if planned.why:
+            result.held.append(planned)
+            result.kept.append((rel, next(iter(planned.why.values()))))
+            progress.leave(rel)
+        else:
+            (result.moves if rel in moves else result.edits).append(planned.change)
+            progress.finish(rel)
+    progress.end()
     return result
 
 
@@ -386,9 +562,14 @@ def _hash(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
-def _new_backup(root: Path) -> Path:
+def _new_backup(root: Path, insist: bool, helper: Optional[unlock.Root]) -> Path:
     home = root / BACKUP_DIR
-    home.mkdir(exist_ok=True)
+    lock = None if home.is_dir() else unlock.lock_of(root)
+    if lock and not lock.own and helper:
+        helper.make_backups()
+    else:
+        with unlock.writable(root) if lock and lock.own and insist else contextlib.nullcontext():
+            home.mkdir(exist_ok=True)
     (home / ".gitignore").write_text("*\n")
     name = datetime.now().strftime("%Y%m%d-%H%M%S")
     for attempt in range(100):
@@ -401,48 +582,136 @@ def _new_backup(root: Path) -> Path:
     raise CleanError(f"cannot create a backup folder in {home}")
 
 
-def apply(plan: Plan) -> Outcome:
-    """Carry out a plan. The backup is complete before the first file changes."""
+def _back_up(plan: Plan, helper: Optional[unlock.Root], progress: Progress) -> tuple[Path, str]:
+    """Copy the files that are about to change, and write down what a backup is for. Returns its folder and when that was."""
+    created, backup = datetime.now().astimezone().isoformat(timespec="seconds"), None
+    try:
+        backup = _new_backup(plan.root, any(change.lock for change in (*plan.edits, *plan.moves)), helper)
+        progress.begin("copy", {edit.path: len(edit.before) for edit in plan.edits})
+        for edit in plan.edits:
+            progress.go_on()
+            progress.at(edit.path)
+            copy = backup / FILES / edit.path
+            copy.parent.mkdir(parents=True, exist_ok=True)
+            copy.write_bytes(edit.before)
+            progress.finish(edit.path)
+        _write_manifest(backup, created, plan.moves, plan.edits)
+        progress.end()
+        progress.go_on()
+        return backup, created
+    except BaseException as e:
+        if backup:
+            _discard(backup)
+        if isinstance(e, OSError):
+            raise CleanError(f"nothing was changed, the backup could not be written: {e}") from None
+        raise
+
+
+def _write_manifest(backup: Path, created: str, moves: Iterable[Move], edits: Iterable[Edit]) -> None:
+    config.write_atomic(backup / MANIFEST, config.to_json({
+        "created": created, "moved": [m.path for m in moves],
+        "edited": [{"path": e.path, "before": _hash(e.before), "after": _hash(e.after)} for e in edits],
+    }))
+
+
+def _overwrite(root: Path, rel: str, before: bytes, after: bytes, lock: Optional[unlock.Lock], helper: Optional[unlock.Root]) -> None:
+    """Change a file in place, so owner, permissions and links stay. When that fails, it gets back what it had."""
+    path = root / rel
+    if lock and not lock.own:
+        if not helper:
+            raise unlock.NotAllowed(str(lock))
+        return helper.overwrite(rel, before, after)
+    with unlock.writable(path) if lock else contextlib.nullcontext():
+        file = os.open(path, os.O_RDWR | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0))
+        try:
+            as_root.put(file, before, after)
+        finally:
+            os.close(file)
+
+
+def _move(root: Path, source: str, target: str, lock: Optional[unlock.Lock], helper: Optional[unlock.Root]) -> None:
+    """Move a file or folder to a place in the project where there is nothing yet."""
+    (root / target).parent.mkdir(parents=True, exist_ok=True)
+    if lock and not lock.own:
+        if not helper:
+            raise unlock.NotAllowed(str(lock))
+        return helper.move(source, target)
+    unlock.move(root / source, root / target)
+
+
+def _has(path: Path, data: bytes) -> bool:
+    try:
+        return not path.is_symlink() and path.read_bytes() == data
+    except OSError:
+        return False
+
+
+def apply(plan: Plan, *, helper: Optional[unlock.Root] = None, then: Optional[Callable[[list[str]], None]] = None, **watch: Any) -> Outcome:
+    """Carry out a plan. The backup is complete before the first file changes.
+
+    When this is cancelled before that, Stopped is raised and nothing has changed. Later it ends after the file that it
+    is at, and what was done until then can be undone. "then" gets the paths of some files after they have changed.
+    The files of somebody else can only be changed with a helper.
+    """
     outcome = Outcome(kept=list(plan.kept))
     if not plan:
         return outcome
-    try:
-        backup = _new_backup(plan.root)
-        files = backup / "files"
-        for edit in plan.edits:
-            copy = files / edit.path
-            copy.parent.mkdir(parents=True, exist_ok=True)
-            copy.write_bytes(edit.before)
-        manifest = {
-            "created": datetime.now().astimezone().isoformat(timespec="seconds"),
-            "moved": [m.path for m in plan.moves],
-            "edited": [{"path": e.path, "before": _hash(e.before), "after": _hash(e.after)} for e in plan.edits],
-        }
-        config.write_atomic(backup / MANIFEST, json.dumps(manifest, indent=2, ensure_ascii=False) + "\n")
-    except OSError as e:
-        raise CleanError(f"nothing was changed, the backup could not be written: {e}") from None
-
-    outcome.backup = backup.name
+    progress = Progress(**watch, then=then)
+    backup, created = _back_up(plan, helper, Progress(**watch))
+    done: list[Edit] = []
+    progress.begin("change", {edit.path: len(edit.before) for edit in plan.edits})
     for edit in plan.edits:
-        path = plan.root / edit.path
+        if progress.stopped():
+            outcome.stopped = True
+            break
+        progress.at(edit.path)
+        path, copy = plan.root / edit.path, backup / FILES / edit.path
         try:
-            if path.is_symlink() or path.read_bytes() != edit.before:
-                raise CleanError("changed while cleaning")
-            path.write_bytes(edit.after)  # in place, so owner, permissions and links stay
-            outcome.edited.append(edit.path)
+            if not _has(locate(plan.root, edit.path), edit.before):
+                raise CleanError("changed in the meantime")
+            _overwrite(plan.root, edit.path, edit.before, edit.after, edit.lock, helper)
         except (CleanError, OSError) as e:
-            outcome.kept.append((edit.path, str(e)))
+            whole = isinstance(e, CleanError) or _has(path, edit.before)
+            outcome.kept.append((edit.path, str(e) if whole else f"{e}. The original is in {copy}"))
+            if not whole:
+                done.append(edit)
+            progress.leave(edit.path)
+        else:
+            outcome.edited.append(edit.path)
+            done.append(edit)
+            progress.finish(edit.path)
+    progress.end()
+
+    moved: list[Move] = []
+    progress.begin("move", {move.path: 0 for move in plan.moves})
     for move in plan.moves:
-        target = files / move.path.rstrip("/")
+        if outcome.stopped or progress.stopped():
+            outcome.stopped = True
+            break
+        progress.at(move.path)
+        rel = move.path.rstrip("/")
         try:
-            target.parent.mkdir(parents=True, exist_ok=True)
-            shutil.move(plan.root / move.path.rstrip("/"), target)
-            outcome.moved.append(move.path)
-        except (shutil.Error, OSError) as e:
+            if not os.path.lexists(locate(plan.root, rel)):
+                raise CleanError("no longer there")
+            _move(plan.root, rel, f"{BACKUP_DIR}/{backup.name}/{FILES}/{rel}", move.lock, helper)
+        except (CleanError, shutil.Error, OSError) as e:
             outcome.kept.append((move.path, str(e)))
-    if not outcome.edited and not outcome.moved:
+            progress.leave(move.path)
+        else:
+            outcome.moved.append(move.path)
+            moved.append(move)
+            progress.finish(move.path)
+    progress.end()
+
+    if not done and not moved:
         _discard(backup)
-        outcome.backup = None
+        return outcome
+    outcome.backup = backup.name
+    if len(done) < len(plan.edits) or len(moved) < len(plan.moves):  # the others are as they were
+        with contextlib.suppress(OSError):  # with too much in it, a backup is as good
+            _write_manifest(backup, created, moved, done)
+            for rel in {edit.path for edit in plan.edits}.difference(edit.path for edit in done):
+                (backup / FILES / rel).unlink(missing_ok=True)
     return outcome
 
 
@@ -465,45 +734,92 @@ def backups(root: Path) -> list[dict]:
     return found
 
 
-def restore(root: Path, backup: str) -> Outcome:
-    """Put everything from a backup back. Files that changed since the clean are left alone and stay in the backup."""
-    root = Path(root).resolve()
+def _in_backup(root: Path, backup: str) -> tuple[Path, dict]:
+    """The folder of a backup, and what it is for."""
     if backup not in {b["id"] for b in backups(root)}:
         raise CleanError(f"there is no backup called {backup}")
     folder = root / BACKUP_DIR / backup
-    manifest = json.loads((folder / MANIFEST).read_text(encoding="utf-8"))
-    outcome = Outcome(backup=backup)
+    return folder, json.loads((folder / MANIFEST).read_text(encoding="utf-8"))
 
-    for item in manifest["edited"]:
-        rel = item["path"]
+
+def paths_in(root: Path, backup: str) -> list[str]:
+    """What restoring a backup puts back, in the order in which that happens."""
+    manifest = _in_backup(Path(root).resolve(), backup)[1]
+    return [*(item["path"] for item in manifest["edited"]), *manifest["moved"]]
+
+
+def _lock_on_the_way_back(root: Path, folder: Path, rel: str) -> Optional[unlock.Lock]:
+    """What keeps the user from moving something from a backup to where it was."""
+    parent = (root / rel).parent
+    return unlock.lock_of_move(folder / FILES / rel.rstrip("/")) or (unlock.lock_of(parent) if parent.is_dir() else None)
+
+
+def restoring_needs_password(root: Path, backup: str) -> bool:
+    """Whether files of somebody else have to be changed to undo a clean."""
+    root = Path(root).resolve()
+    folder, manifest = _in_backup(root, backup)
+
+    def foreign(find: Callable[[], Optional[unlock.Lock]]) -> bool:
         try:
-            path, copy = locate(root, rel), folder / "files" / rel
-            current = _hash(path.read_bytes()) if path.is_file() and not path.is_symlink() else None
-            if current == item["before"]:
-                continue
-            original = copy.read_bytes()
-            if current != item["after"]:
-                raise CleanError(f"changed since the clean, the original is in {copy}")
-            path.write_bytes(original)
-            outcome.edited.append(rel)
-        except (CleanError, OSError) as e:
-            outcome.kept.append((rel, str(e)))
+            lock = find()
+            return lock is not None and not lock.own
+        except (CleanError, OSError):
+            return False
+    return (any(foreign(lambda rel=item["path"]: unlock.lock_of(locate(root, rel))) for item in manifest["edited"])
+            or any(foreign(lambda rel=rel: _lock_on_the_way_back(root, folder, rel)) for rel in manifest["moved"]))
 
-    for rel in manifest["moved"]:
-        source = folder / "files" / rel.rstrip("/")
+
+def restore(root: Path, backup: str, *, helper: Optional[unlock.Root] = None, then: Optional[Callable[[list[str]], None]] = None, **watch: Any) -> Outcome:
+    """Put everything from a backup back. Files that changed since the clean are left alone and stay in the backup.
+
+    When this is cancelled, it ends after the file that it is at. The backup stays, and the next time goes on from there.
+    """
+    root = Path(root).resolve()
+    folder, manifest = _in_backup(root, backup)
+    outcome, progress = Outcome(backup=backup), Progress(**watch, then=then)
+    edits = {item["path"]: item for item in manifest["edited"]}
+
+    def put_back(rel: str) -> bool:
+        """Undo an edit. False when there is nothing to undo."""
+        path, copy = locate(root, rel), folder / FILES / rel
+        now = path.read_bytes() if path.is_file() and not path.is_symlink() else None
+        current = None if now is None else _hash(now)
+        if current == edits[rel]["before"]:
+            return False
+        original = copy.read_bytes()
+        if now is None or current != edits[rel]["after"]:
+            raise CleanError(f"changed since the clean, the original is in {copy}")
+        _overwrite(root, rel, now, original, unlock.lock_of(path), helper)
+        return True
+
+    def move_back(rel: str) -> bool:
+        source = folder / FILES / rel.rstrip("/")
         if not os.path.lexists(source):
-            continue  # it was never moved, or an earlier restore already put it back
+            return False  # it was never moved, or an earlier restore already put it back
+        if os.path.lexists(locate(root, rel)):
+            raise CleanError(f"there is a new one, the original is in {source}")
+        _move(root, source.relative_to(root).as_posix(), rel.rstrip("/"), _lock_on_the_way_back(root, folder, rel), helper)
+        return True
+
+    sizes = {rel: size_of(folder / FILES, rel) for rel in (*edits, *manifest["moved"])}
+    progress.begin("back", sizes)
+    for rel in sizes:
+        if progress.stopped():
+            outcome.stopped = True
+            break
+        progress.at(rel)
+        undo, back = (put_back, outcome.edited) if rel in edits else (move_back, outcome.moved)
         try:
-            path = locate(root, rel)
-            if os.path.lexists(path):
-                raise CleanError(f"there is a new one, the original is in {source}")
-            path.parent.mkdir(parents=True, exist_ok=True)
-            shutil.move(source, path)
-            outcome.moved.append(rel)
+            if undo(rel):
+                back.append(rel)
         except (CleanError, shutil.Error, OSError) as e:
             outcome.kept.append((rel, str(e)))
+            progress.leave(rel)
+        else:
+            progress.finish(rel)
+    progress.end()
 
-    if not outcome.kept:
+    if not outcome.kept and not outcome.stopped:
         _discard(folder)
     return outcome
 

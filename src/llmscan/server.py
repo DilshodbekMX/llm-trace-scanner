@@ -7,6 +7,7 @@ the token that was put into the page and name this server as its host. Other web
 from __future__ import annotations
 
 import argparse
+import contextlib
 import errno
 import html
 import json
@@ -21,13 +22,14 @@ import time
 import traceback
 import webbrowser
 from collections import Counter, OrderedDict
-from dataclasses import dataclass, field, fields, replace
+from dataclasses import asdict, dataclass, field, fields, replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from itertools import groupby
 from pathlib import Path
-from typing import Any, Callable, Iterable, Optional
+from typing import Any, Callable, Iterable, Optional, Union
 
-from llmscan import __version__, cleaner, config, editing, engine, examples, report, saved
+from llmscan import __version__, cleaner, config, editing, engine, examples, report, saved, unlock
+from llmscan.cleaner import LOCKED, PINNED
 from llmscan.matcher import decode
 from llmscan.rules import (FILENAME_RULES, LOW, MOVE, PATH_RULES, REPORT, RULE_IDS, SEVERITY, STRIP, SUGGEST, TEXT_RULES, TOOLS,
                            Phrase, TextRule, phrase)
@@ -55,14 +57,14 @@ LONG_LINE = 400  # characters; of longer lines the page gets what surrounds the 
 AT_ONCE = 5000  # findings in one message, when the results of an earlier scan are sent
 VIEWS = {MOVE: "clean", STRIP: "clean", SUGGEST: "sentences", REPORT: "reported"}  # where the page lists them
 TOTALS = [f.name for f in fields(engine.ScanResult) if f.name not in ("root", "findings", "read")]
+# How long the steps of a change take for the same files, compared with each other, so that the percentage goes up evenly.
+# A file is looked at again as soon as it has changed, and that is counted as a part of the change.
+FINAL = {"check", "change", "move", "back"}  # after these, a file is done
+COSTS = {"lists": 0, "check": 25, "find": 1, "unlock": 0, "copy": 1, "change": 12, "back": 12, "move": 1}
 
 
 class BadRequest(ValueError):
     pass
-
-
-class Stopped(Exception):
-    """The user did not want to wait for it."""
 
 
 def _stamp(root: Path, rel: str) -> Optional[list[int]]:
@@ -103,6 +105,7 @@ class Scan:
     over: threading.Event = field(default_factory=threading.Event)  # set when the scan is
     kept: bool = True  # whether the results are kept for the next time
     version: str = __version__  # of the scanner that has scanned
+    reviewed: Optional[tuple[tuple, cleaner.Plan]] = None  # what the page shows of a cleaning, and what that is for
 
     @classmethod
     def start(cls, root: Path, tools: list[str], exclude: list[str], **more: Any) -> "Scan":
@@ -164,31 +167,10 @@ class Scan:
         return [(index, finding) for index, finding in enumerate(self.findings) if index not in self.gone]
 
     def again(self, paths: list[str], **watch: Any) -> dict:
-        """Look at some files again after a change. What is found in one takes the numbers of its earlier results."""
-        self.renewed.update(paths)
-        stamps = {rel: _stamp(self.root, rel) for rel in paths}
-        old: dict[str, list[int]] = {rel: [] for rel in paths}
-        for index, finding in enumerate(self.findings):
-            if finding.path in old:
-                old[finding.path].append(index)
-        there = [rel for rel in old if os.path.lexists(cleaner.locate(self.root, rel))]
-        new: dict[str, list[engine.Finding]] = {rel: [self.findings[i] for i in old[rel]] for rel in there if rel.endswith("/")}
-        result = engine.scan(self.root, self.options_now(), files=[rel for rel in there if not rel.endswith("/")], **watch)
-        if result.stopped:
-            raise Stopped
-        for finding in result.findings:
-            new.setdefault(finding.path, []).append(finding)
-        found, gone = [], []
-        for rel, numbers in old.items():
-            now = new.get(rel, [])
-            numbers += range(len(self.findings), len(self.findings) + len(now) - len(numbers))  # new ones, if there are more than before
-            for index, finding in zip(numbers, now):
-                self.findings[index:index + 1] = [finding]  # at the end, this adds it
-                found.append({"index": index, "finding": _told(finding)})
-            gone += numbers[len(now):]
-        self.gone = self.gone.difference(*old.values()).union(gone)
-        self.stamps.update(stamps)
-        return {"found": found, "gone": gone, "turn": self._put_in_order({**{rel: [] for rel in old}, **new})}
+        """Look at some files again after a change."""
+        renewal = _Renewal(self)
+        renewal.look(paths, **watch)
+        return renewal.take()
 
     def _put_in_order(self, new: dict[str, list[engine.Finding]]) -> int:
         """Replace the results for these files in what is exported. Returns the number of this change."""
@@ -266,13 +248,101 @@ class Scan:
         self.gone.update(old.values())
         return {"found": found, "gone": sorted(old.values()), "turn": self._put_in_order(new)}
 
-    def checksums(self, ignore: bool) -> cleaner.Checksums:
-        """The checksums that cleaning must not break, looked up once per scan."""
-        if ignore:
-            return cleaner.Checksums()
+    def planned(self, chosen: list[int]) -> Optional[cleaner.Plan]:
+        """What cleaning these results would do, if that was worked out already and nothing has changed since."""
+        return self.reviewed[1] if self.reviewed and self.reviewed[0] == (chosen, self.turn) else None
+
+    def plan(self, chosen: list[int], **watch: Any) -> cleaner.Plan:
+        """Work out what cleaning these results would do. That takes a while, so it is remembered from the review until the cleaning."""
+        what, findings = (chosen, self.turn), [self.findings[i] for i in chosen]
         if self.recorded is None:
-            self.recorded = cleaner.recorded_checksums(self.root)
-        return self.recorded
+            self.recorded = cleaner.recorded_checksums(self.root, **watch)
+        plan = cleaner.plan(self.root, findings, self.options, checksums=self.recorded, **watch)
+        self.reviewed = what, plan
+        return plan
+
+
+class _Folders:
+    """How far some work is in each folder. The folders with the most files are told apart, in the order in which it gets to them."""
+
+    ROWS = 8
+
+    def __init__(self, paths: Iterable[str], left: Iterable[str] = ()):
+        left = list(left)
+        paths = [*paths, *left]
+        above = os.path.commonprefix([self._folder(path) for path in paths])
+        self.above = above[:above.rfind("/") + 1]  # the folder that all of them are in
+        files = Counter(map(self._row, paths))
+        apart = {name for name, _ in files.most_common(self.ROWS if len(files) <= self.ROWS else self.ROWS - 1)}
+        self.rows = {name: [name, count, 0, 0] for name, count in files.items() if name in apart}
+        if len(apart) < len(files):
+            self.rows[None] = [None, sum(files.values()) - sum(row[1] for row in self.rows.values()), 0, 0]
+        self.count(left, False)
+
+    @staticmethod
+    def _folder(path: str) -> str:
+        return path[:path.rstrip("/").rfind("/") + 1]
+
+    def _row(self, path: str) -> str:
+        """The folder right below, or nothing for a file that is in none of them."""
+        below = path[len(self.above):].rstrip("/")
+        return below[:below.find("/") + 1]
+
+    def count(self, paths: list[str], done: bool) -> None:
+        for path in paths:
+            name = self._row(path)
+            self.rows[name if name in self.rows else None][2 if done else 3] += 1
+
+    def told(self) -> dict:
+        """Name, files, those that are done and those that were left alone, for each row."""
+        return {"above": self.above, "rows": list(self.rows.values())}
+
+
+class _Renewal:
+    """Looks at files that have changed, some at a time, and in the end puts what is in them in the place of their earlier results."""
+
+    def __init__(self, scan: Scan):
+        self.scan, self.options = scan, scan.options_now()
+        self.known = {finding.path for finding in scan.findings}
+        self.stamps: dict[str, Optional[list[int]]] = {}
+        self.new: dict[str, list[engine.Finding]] = {}
+
+    def look(self, paths: list[str], **watch: Any) -> None:
+        root, stamps = self.scan.root, {rel: _stamp(self.scan.root, rel) for rel in paths}
+        self.scan.renewed.update(paths)
+        files: list[str] = []
+        for rel in paths:
+            if not rel.endswith("/"):
+                files += [rel] * (stamps[rel] is not None)
+            elif stamps[rel] is not None and rel not in self.known:  # it comes from a backup that is older than the scan
+                files += [os.path.join(base, name)[len(str(root)) + 1:] for base, _, names in os.walk(root / rel) for name in sorted(names)]
+        result = engine.scan(root, self.options, files=files, **watch)
+        if result.stopped:
+            raise cleaner.Stopped
+        self.stamps.update(stamps)
+        self.new.update({rel: [] for rel in paths})
+        for finding in result.findings:
+            self.new.setdefault(finding.path, []).append(finding)
+
+    def take(self) -> dict:
+        """What is found in a file takes the numbers of its earlier results."""
+        scan, old = self.scan, {rel: [] for rel in self.new}
+        for index, finding in enumerate(scan.findings):
+            if finding.path in old:
+                old[finding.path].append(index)
+        found, gone = [], []
+        for rel, numbers in old.items():
+            if rel.endswith("/") and rel in self.known and self.stamps[rel] is not None:
+                self.new[rel] = [scan.findings[i] for i in numbers]  # there is nothing to read in a folder
+            now = self.new[rel]
+            numbers += range(len(scan.findings), len(scan.findings) + len(now) - len(numbers))  # new ones, if there are more than before
+            for index, finding in zip(numbers, now):
+                scan.findings[index:index + 1] = [finding]  # at the end, this adds it
+                found.append({"index": index, "finding": _told(finding)})
+            gone += numbers[len(now):]
+        scan.gone = scan.gone.difference(*old.values()).union(gone)
+        scan.stamps.update(self.stamps)
+        return {"found": found, "gone": gone, "turn": scan._put_in_order(self.new)}
 
 
 def _get(body: dict, key: str, kind: type, default: Any = None) -> Any:
@@ -396,7 +466,7 @@ def _diff(edit: cleaner.Edit, context: int = 2) -> list[dict]:
 def _edit(edit: cleaner.Edit, lines: int = DIFF_LINES) -> dict:
     """An edit for the page. Without lines, it says that there are more to ask for."""
     diff = _diff(edit) if lines else []
-    return {"path": edit.path, "count": edit.count, "diff": diff[:lines], "more": max(len(diff) - lines, 0) if lines else None}
+    return {"path": edit.path, "count": edit.count, "diff": diff[:lines], "more": max(len(diff) - lines, 0) if lines else None, "lock": edit.lock and asdict(edit.lock)}
 
 
 def _named(finding: engine.Finding, text: str) -> list[tuple[int, int]]:
@@ -461,11 +531,12 @@ def _context(scan: Scan, finding: engine.Finding) -> dict:
     if engine.is_binary(data):
         return {"lines": [], "refused": None, "binary": True, **name}
     refused = None
+    change = {"unfit": editing.unfit(path), "lock": _lock(path)}
     if finding.action in (STRIP, SUGGEST):
         try:
-            plan = cleaner.plan(scan.root, [finding], scan.options, checksums={})
+            plan = cleaner.plan(scan.root, [finding], scan.options, checksums={}).insist({LOCKED})
             if plan.edits:
-                return {"lines": _diff(plan.edits[0], AROUND), "refused": None, "locked": editing.locked(path)}
+                return {"lines": _diff(plan.edits[0], AROUND), "refused": None, **change}
             refused = plan.kept[0][1]
         except cleaner.CleanError as e:
             refused = str(e)
@@ -473,7 +544,16 @@ def _context(scan: Scan, finding: engine.Finding) -> dict:
     parts = _parts(finding, lines)
     if finding.category == "filename":
         name["only_name"] = not parts and len(data) < scan.options.max_file_size
-    return {**_pointed_out(finding, lines, parts), "refused": refused, "locked": editing.locked(path), **name}
+    return {**_pointed_out(finding, lines, parts), "refused": refused, **change, **name}
+
+
+def _lock(path: Path) -> Optional[dict]:
+    """Whether a file is read-only, and whose it is."""
+    try:
+        lock = unlock.lock_of(path)
+        return lock and asdict(lock)
+    except OSError:
+        return None
 
 
 def _installed() -> str:
@@ -563,15 +643,14 @@ class Handler(BaseHTTPRequestHandler):
             raise BadRequest("the scan is still running")
         return scan
 
-    def _selected(self, body: dict, finished: bool = True) -> tuple[Scan, list[engine.Finding]]:
+    def _selected(self, body: dict, finished: bool = True) -> tuple[Scan, list[int]]:
         scan = self._scan_of(body, finished)
-        findings = scan.findings
         chosen = _get(body, "selected", list)
-        if not all(type(i) is int and 0 <= i < len(findings) for i in chosen):
+        if not all(type(i) is int and 0 <= i < len(scan.findings) for i in chosen):
             raise BadRequest("selected must be a list of result numbers")
         if not scan.gone.isdisjoint(chosen):
             raise BadRequest("some of these results have changed in the meantime, close this and look at them again")
-        return scan, [findings[i] for i in sorted(set(chosen))]
+        return scan, sorted(set(chosen))
 
     def _files(self, body: dict) -> tuple[Scan, list[str]]:
         """Files that have or had a result, because no others can be changed."""
@@ -600,9 +679,63 @@ class Handler(BaseHTTPRequestHandler):
             work(send)
         except (BrokenPipeError, ConnectionError):
             pass  # the page was closed
+        except (config.ConfigError, cleaner.CleanError, OSError) as e:
+            send("error", message=str(e))
         except Exception as e:
             traceback.print_exc()
             send("error", message=f"this failed: {e}")
+
+    def _watched(self, body: dict, steps: list[str], work: Callable[..., None], *, changes: bool = True) -> None:
+        """Do something with many files, and tell the page how far it is. The page gives it a name, by which it can stop it.
+
+        The work gets a function for its answer, another one to say which files it is about and which of them are left alone,
+        and what it needs to be watched.
+        When the page is closed in the meantime, something that changes files goes on to its end, because that is what the
+        user has asked for.
+        """
+        name, stop = _get(body, "work", str, ""), threading.Event()
+        costs, folders = [COSTS[step] for step in steps], []
+
+        def run(send: Callable[..., None]) -> None:
+            def tell(kind: str, **data: Any) -> None:
+                try:
+                    send(kind, **data)
+                except OSError:
+                    if not changes:
+                        stop.set()
+
+            def progress(data: dict) -> None:
+                at, share, ready, kept = steps.index(data["step"]), data["share"], data.pop("ready"), data.pop("kept")
+                for one in folders:
+                    one.count(ready if data["step"] in FINAL else [], True)
+                    one.count(kept, False)
+                    data["folders"] = one.told()
+                tell("progress", **{**data, "steps": steps, "share": None if share is None else (sum(costs[:at]) + costs[at] * share) / sum(costs)})
+
+            try:
+                work(lambda **answer: tell("done", **answer), lambda paths, left=(): folders.append(_Folders(paths, left)), on_progress=progress, cancelled=stop.is_set)
+            except cleaner.Stopped:
+                tell("done", stopped=True, backup=None)
+
+        if name:
+            self.server.works[name] = stop
+        try:
+            self._stream(run)
+        finally:
+            self.server.works.pop(name, None)
+
+    def _permission(self, folder: Path, on_progress: Callable[[dict], None], cancelled: Callable[[], bool]) -> Optional[unlock.Root]:
+        """The permission to change the files of somebody else, for which the system asks for the password. If it cannot, these files stay as they are."""
+        if unlock.way() is None:
+            return None
+        if not self.server.allowed(folder):
+            on_progress({"step": "unlock", "path": "", "share": None, "files_done": 0, "files_listed": 0, "ready": [], "kept": []})
+        try:
+            return self.server.permission(folder, cancelled)
+        except unlock.NotAllowed as e:
+            if cancelled():
+                raise cleaner.Stopped from None
+            raise cleaner.CleanError(f"nothing was changed, because {e}") from None
 
     def api_info(self, body: dict) -> None:
         self._json({
@@ -610,7 +743,7 @@ class Handler(BaseHTTPRequestHandler):
                        "text": sum(r.tool == t.id for r in (*TEXT_RULES, *FILENAME_RULES))} for t in TOOLS],
             "rules": sorted(RULE_IDS), "severities": SEVERITY, "skipped": sorted(engine.SKIP_DIRS),
             "phrases": [group._asdict() for group in examples.GROUPS],
-            "browse": _dialog("") is not None,
+            "browse": _dialog("") is not None, "asks": unlock.way(),
             "recent": saved.recent(), "kept_in": saved.where(),
         })
 
@@ -674,7 +807,7 @@ class Handler(BaseHTTPRequestHandler):
             with self.server.changing:
                 try:
                     changed = scan.catch_up(tell)
-                except Stopped:
+                except cleaner.Stopped:
                     return
                 if changed:
                     scan.keep()
@@ -728,9 +861,12 @@ class Handler(BaseHTTPRequestHandler):
             self._stream(work)
 
     def api_stop(self, body: dict) -> None:
-        scan = self.server.scans.get(_get(body, "scan", str))
+        """End a scan, or some work that has a name."""
+        scan, work = self.server.scans.get(_get(body, "scan", str, "")), self.server.works.get(_get(body, "work", str, ""))
         if scan:
             scan.stop.set()
+        if work:
+            work.set()
         self._json({})
 
     def api_context(self, body: dict) -> None:
@@ -746,7 +882,7 @@ class Handler(BaseHTTPRequestHandler):
         scan, rel = self._file(body)
         cleaner.check_root(scan.root)
         file = editing.opened(editing.read(scan.root, rel))
-        self._json({**file, **_marks(scan, rel, file["text"])})
+        self._json({**file, **_marks(scan, rel, file["text"]), "lock": _lock(scan.root / rel)})
 
     def api_check(self, body: dict) -> None:
         """What is in an edited text that is not saved yet, and with "diff" also how it differs from the file."""
@@ -766,8 +902,13 @@ class Handler(BaseHTTPRequestHandler):
 
     def api_write(self, body: dict) -> None:
         scan, rel = self._file(body)
+        anyway, unlocked, lock = body.get("anyway") is True, body.get("unlocked") is True, _lock(scan.root / rel)
+        try:
+            helper = self.server.permission(scan.root) if lock and not lock["own"] and (anyway or unlocked) else None
+        except unlock.NotAllowed as e:
+            raise cleaner.CleanError(f"the file was not saved, because {e}") from None
         with self.server.changing:
-            self._json(editing.save(scan.root, rel, _get(body, "text", str), _get(body, "version", str), body.get("anyway") is True))
+            self._json(editing.save(scan.root, rel, _get(body, "text", str), _get(body, "version", str), anyway, unlocked, helper))
 
     # Replacing words in many files
 
@@ -803,24 +944,70 @@ class Handler(BaseHTTPRequestHandler):
 
     def api_replace(self, body: dict) -> None:
         scan, paths = self._files(body)
-        with self.server.changing:
-            outcome, count = self._replacement(body).apply(scan.root, paths)
-        self._json({"root": str(scan.root), "count": count, **outcome.to_dict()})
+        cleaner.check_root(scan.root)
+        replacement, insist = self._replacement(body), {LOCKED}.intersection(_strings(body, "insist"))
+        locks = [_lock(cleaner.locate(scan.root, rel)) for rel in paths] if insist else []
+        foreign = any(lock and not lock["own"] for lock in locks)
+
+        def work(answer: Callable[..., None], expect: Callable[..., None], **watch: Any) -> None:
+            expect(paths)
+            helper = self._permission(scan.root, **watch) if foreign else None
+            with self.server.changing:
+                renewal = _Renewal(scan)
+                outcome, count = replacement.apply(scan.root, paths, insist, helper=helper, then=renewal.look, **watch)
+                answer(root=str(scan.root), count=count, **outcome.to_dict(), **renewal.take())
+                scan.keep()
+
+        self._watched(body, [*(["unlock"] if foreign else []), "find", "copy", "change"], work)
 
     # Cleaning
 
     def api_preview(self, body: dict) -> None:
-        scan, findings = self._selected(body)
-        plan = cleaner.plan(scan.root, findings, scan.options, checksums=scan.checksums(body.get("pinned") is True))
-        self._json({"moves": [{"path": m.path, "files": m.files} for m in plan.moves], "edits": [_edit(edit) for edit in plan.edits],
-                    "kept": plan.kept, "pinned": plan.pinned, "all_lists": plan.all_lists})
+        """What cleaning would do. It also tells what is held back, so that the page can show that as well when the user insists on it."""
+        scan, chosen = self._selected(body)
+        cleaner.check_root(scan.root)
+        for other in list(self.server.scans.values()):
+            other.reviewed = None  # it can be as large as all files that it changes
+
+        def shown(change: Union[cleaner.Edit, cleaner.Move]) -> dict:
+            return _edit(change) if isinstance(change, cleaner.Edit) else asdict(change)
+
+        def work(answer: Callable[..., None], expect: Callable[..., None], **watch: Any) -> None:
+            expect(dict.fromkeys(scan.findings[i].path for i in chosen))
+            plan = scan.plan(chosen, **watch)
+            answer(moves=[*map(shown, plan.moves)], edits=[*map(shown, plan.edits)], kept=plan.kept,
+                   held=[{**shown(one.change), "why": one.why} for one in plan.held], all_lists=plan.all_lists)
+
+        self._watched(body, ["lists", "check"], work, changes=False)
+
+    def api_cancel(self, body: dict) -> None:
+        """The user has closed the review."""
+        self._scan_of(body).reviewed = None
+        self._json({})
 
     def api_clean(self, body: dict) -> None:
-        scan, findings = self._selected(body)
-        with self.server.changing:
-            checksums = scan.checksums(body.get("pinned") is True)
-            outcome = cleaner.apply(cleaner.plan(scan.root, findings, scan.options, checksums=checksums))
-        self._json({"root": str(scan.root), **outcome.to_dict()})
+        """Clean what was reviewed, and look at every file again right after it has changed."""
+        scan, chosen = self._selected(body)
+        cleaner.check_root(scan.root)
+        insist, actions = {PINNED, LOCKED}.intersection(_strings(body, "insist")), {scan.findings[i].action for i in chosen}
+        reviewed = scan.planned(chosen)
+        steps = ["lists", "check"] if reviewed is None else []
+        steps += ["unlock"] if LOCKED in insist and (reviewed is None or reviewed.insist(insist).needs_password) else []
+        steps += ["copy", "change"] if actions - {MOVE} else []
+        steps += ["move"] if MOVE in actions else []
+
+        def work(answer: Callable[..., None], expect: Callable[..., None], **watch: Any) -> None:
+            plan = (scan.plan(chosen, **watch) if reviewed is None else reviewed).insist(insist)
+            expect((change.path for change in (*plan.edits, *plan.moves)), (path for path, _ in plan.kept))
+            helper = self._permission(scan.root, **watch) if plan.needs_password else None
+            with self.server.changing:
+                renewal = _Renewal(scan)
+                outcome = cleaner.apply(plan, helper=helper, then=renewal.look, **watch)
+                scan.reviewed = None  # but not when it was stopped before the first change, because then the user is back at the review
+                answer(root=str(scan.root), **outcome.to_dict(), **renewal.take())
+                scan.keep()
+
+        self._watched(body, steps, work)
 
     def api_again(self, body: dict) -> None:
         scan, paths = self._files(body)
@@ -830,9 +1017,9 @@ class Handler(BaseHTTPRequestHandler):
 
     def api_accept(self, body: dict) -> None:
         """The user says these are no traces: leave them out of future scans."""
-        scan, findings = self._selected(body, finished=False)
+        scan, chosen = self._selected(body, finished=False)
         with self.server.changing:
-            self._json({"root": str(scan.root), "added": config.extend_baseline(scan.root, ((f.path, f.id) for f in findings))})
+            self._json({"root": str(scan.root), "added": config.extend_baseline(scan.root, ((f.path, f.id) for f in map(scan.findings.__getitem__, chosen)))})
             if scan.result:
                 scan.keep()
 
@@ -845,9 +1032,25 @@ class Handler(BaseHTTPRequestHandler):
         self._json({"backups": cleaner.backups(_folder(body))})
 
     def api_restore(self, body: dict) -> None:
-        root = _folder(body)
-        with self.server.changing:
-            self._json(cleaner.restore(root, _get(body, "backup", str)).to_dict())
+        """Put back what is in a backup. When the page has results of this folder, it also gets what these files add to them."""
+        root, backup = _folder(body), _get(body, "backup", str)
+        scan = self.server.scans.get(_get(body, "scan", str, ""))
+        foreign = cleaner.restoring_needs_password(root, backup)
+
+        def work(answer: Callable[..., None], expect: Callable[..., None], **watch: Any) -> None:
+            helper = None
+            expect(cleaner.paths_in(root, backup))
+            if foreign:
+                with contextlib.suppress(cleaner.CleanError):  # without the password, all others are put back
+                    helper = self._permission(root, **watch)
+            with self.server.changing:
+                renewal = _Renewal(scan) if scan and scan.result and scan.root == root else None
+                outcome = cleaner.restore(root, backup, helper=helper, then=renewal.look if renewal else None, **watch)
+                answer(**outcome.to_dict(), **(renewal.take() if renewal else {}))
+                if renewal:
+                    scan.keep()
+
+        self._watched(body, [*(["unlock"] if foreign else []), "back"], work)
 
     def api_export(self, body: dict) -> None:
         scan = self._scan_of(body)
@@ -879,13 +1082,16 @@ class Server(ThreadingHTTPServer):
     daemon_threads = True
 
     def __init__(self, port: int, start: str = ""):
+        self.roots: dict[Path, unlock.Root] = {}  # the permission to change the files of others, for each folder
         super().__init__(("127.0.0.1", port), Handler)
         self.start = start
         self.token = secrets.token_urlsafe(24)
         self.hosts = {f"{name}:{self.server_port}" for name in ("127.0.0.1", "localhost")}
         self.files = {name: (path.read_bytes(), kind) for name, (path, kind) in FILES.items()}  # so that an update does not change half of the program
         self.scans: "OrderedDict[str, Scan]" = OrderedDict()
+        self.works: dict[str, threading.Event] = {}  # what is going on and can be stopped
         self.changing = threading.Lock()
+        self.asking = threading.Lock()
 
     @property
     def url(self) -> str:
@@ -900,6 +1106,21 @@ class Server(ThreadingHTTPServer):
         scan = self.scans.pop(key, None)
         if scan:
             scan.stop.set()
+
+    def allowed(self, folder: Path) -> bool:
+        return folder in self.roots and self.roots[folder].alive
+
+    def permission(self, folder: Path, cancelled: Optional[Callable[[], bool]] = None) -> unlock.Root:
+        """The permission to change the files of others in a folder. It lasts for a few minutes, and then the system asks for the password again."""
+        with self.asking:
+            if not self.allowed(folder):
+                self.roots[folder] = unlock.Root.ask(folder, cancelled)
+            return self.roots[folder]
+
+    def server_close(self) -> None:
+        super().server_close()
+        for root in self.roots.values():
+            root.close()
 
     def handle_error(self, request: Any, client_address: Any) -> None:
         if not isinstance(sys.exc_info()[1], (ConnectionError, TimeoutError)):

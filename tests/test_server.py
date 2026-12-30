@@ -47,9 +47,13 @@ class ServerTest(ProjectTest):
         return response.status, content
 
     def api(self, name, body, status=200):
+        """The answer of the scanner. When that comes after messages about how far it is, these are left out."""
         got, content = self.post(name, body)
         self.assertEqual(got, status, content)
-        return json.loads(content)
+        answer = json.loads(content.splitlines()[-1])
+        if "type" in answer:
+            self.assertEqual(answer.pop("type"), "done", answer)
+        return answer
 
     def scan(self, **body):
         status, content = self.post("scan", {"id": "s1", "path": str(self.root), **body})
@@ -57,6 +61,24 @@ class ServerTest(ProjectTest):
         messages = [json.loads(line) for line in content.splitlines()]
         messages[-1]["findings"] = [f for m in messages for f in m.get("found", [])]
         return messages
+
+    def results(self):
+        """Path, line, id and replacement of all results, the way the exports have them."""
+        return [(f["path"], f["line"], f["id"], f["replacement"]) for f in json.loads(self.post("export", {"scan": "s1", "format": "json"})[1])["findings"]]
+
+    def start(self, name, body):
+        """Send a request and read the answer line by line."""
+        connection = http.client.HTTPConnection("127.0.0.1", self.server.server_port, timeout=10)
+        self.addCleanup(connection.close)
+        connection.request("POST", f"/api/{name}", json.dumps({"scan": "s1", "work": "w1", **body}), {"X-Token": self.server.token})
+        return connection.getresponse()
+
+    def until(self, response, step, done):
+        """The first message that says that so many files are done in this step."""
+        while True:
+            message = json.loads(response.readline())
+            if message["type"] != "progress" or message["step"] == step and message["files_done"] >= done:
+                return message
 
 
 class ServerTests(ServerTest):
@@ -312,8 +334,9 @@ class ServerTests(ServerTest):
                 self.assertIn("no result in this file", self.api(name, {**body, "path": path, "paths": ["a.py", path]}, 400)["error"])
             self.api(name, {**body, "path": "a.py", "paths": ["a.py"], "scan": "never"}, 400)
         self.assertEqual((self.root / "b.py").read_text(), "x = 1\n")
-        self.assertIsNone(self.api("context", {"scan": "s1", "index": found.index("a.py")})["locked"])
-        self.assertNotIn("locked", self.api("context", {"scan": "s1", "index": found.index(".claude/")}))
+        context = self.api("context", {"scan": "s1", "index": found.index("a.py")})
+        self.assertEqual((context["unfit"], context["lock"]), (None, None))
+        self.assertNotIn("unfit", self.api("context", {"scan": "s1", "index": found.index(".claude/")}))
         # What the user has hidden is not marked any more.
         self.assertEqual(len(self.api("edit", {"scan": "s1", "path": "a.py"})["marks"]), 1)
         self.api("accept", {"scan": "s1", "selected": [found.index("a.py")]})
@@ -348,8 +371,8 @@ class ServerTests(ServerTest):
         self.assertEqual((self.root / "docs/a.md").read_bytes(), b"# Notes\r\n\r\nWritten by Ann\r\n")
         self.assertEqual((self.root / "docs/b.md").read_text(), "written by claude code\n\nWritten by Ann.\nWritten by Ann\n")
         self.assertIn("Claude", (self.root / "x.py").read_text())
-        again = self.api("again", {"scan": "s1", "paths": result["edited"]})
-        self.assertNotIn("docs/a.md", [r["finding"]["path"] for r in again["found"]])
+        self.assertNotIn("docs/a.md", [r["finding"]["path"] for r in result["found"]])
+        self.assertEqual({r["finding"]["path"] for r in result["found"]}, {"docs/b.md"})
         self.assertEqual(self.api("restore", {"path": result["root"], "backup": result["backup"]})["edited"], ["docs/a.md", "docs/b.md"])
         self.assertIn(b"Written by Claude Code\r\n", (self.root / "docs/a.md").read_bytes())
 
@@ -360,14 +383,14 @@ class ServerTests(ServerTest):
         done = self.api("clean", {"scan": "s1", "selected": [0, 1, 2]})
         changed = done["moved"] + done["edited"]
         self.assertEqual(sorted(changed), [".cursor/", "CLAUDE.md", "a.py"])
-        again = self.api("again", {"scan": "s1", "paths": changed})
-        self.assertEqual([(r["index"], r["finding"]["line"]) for r in again["found"]], [(2, 1)])
-        self.assertEqual(sorted(again["gone"]), [0, 1, 3])
+        self.assertEqual([(r["index"], r["finding"]["line"]) for r in done["found"]], [(2, 1)])
+        self.assertEqual((sorted(done["gone"]), done["turn"]), ([0, 1, 3], 1))
         self.assertEqual([path for path, *_ in self.results()], ["a.py", "b.py"])
-        self.api("restore", {"path": str(self.root), "backup": done["backup"]})
-        again = self.api("again", {"scan": "s1", "paths": changed})
-        self.assertEqual([r["finding"] for r in sorted(again["found"], key=lambda r: r["index"])], before[:4])
-        self.assertEqual(again["gone"], [])
+        again = self.api("again", {"scan": "s1", "paths": changed})  # as after saving a file in the editor
+        self.assertEqual((again["found"], sorted(again["gone"]), again["turn"]), (done["found"], sorted(done["gone"]), 2))
+        back = self.api("restore", {"path": str(self.root), "backup": done["backup"], "scan": "s1"})
+        self.assertEqual([r["finding"] for r in sorted(back["found"], key=lambda r: r["index"])], before[:4])
+        self.assertEqual((back["gone"], back["turn"]), ([], 3))
         exported = json.loads(self.post("export", {"scan": "s1", "format": "json"})[1])["findings"]
         self.assertEqual(exported, before)
 
@@ -387,10 +410,6 @@ class ServerTests(ServerTest):
         self.assertEqual([m["type"] for m in parts], ["part", "done"])
         self.assertEqual(parts[1]["turn"], parts[0]["turn"] + 1)
         return [r for m in parts for r in m["found"]], [index for m in parts for index in m["gone"]], messages
-
-    def results(self):
-        """Path, line, id and replacement of all results, the way the exports have them."""
-        return [(f["path"], f["line"], f["id"], f["replacement"]) for f in json.loads(self.post("export", {"scan": "s1", "format": "json"})[1])["findings"]]
 
     def test_phrases_are_found_without_another_scan(self):
         self.write({"a.md": "Written by Gemini.\n\nMade by us.\n", "b.py": "# Made by us\nx = 1\n", "c.txt": "x\n", "d.md": "Written by Claude.\n\nGenerated by Grok\n"})
@@ -415,15 +434,13 @@ class ServerTests(ServerTest):
         self.assertIn("have changed in the meantime", self.api("preview", {"scan": "s1", "selected": [0]}, 400)["error"])
         self.assertIn("no longer there", self.api("context", {"scan": "s1", "index": 0}, 400)["error"])
 
-        edits = self.api("clean", {"scan": "s1", "selected": [3, 4, 5]})
+        done = self.api("clean", {"scan": "s1", "selected": [3, 4, 5]})
         self.assertEqual((self.root / "a.md").read_text(), "Written by Claude.\n")
         self.assertEqual((self.root / "b.py").read_text(), "x = 1\n")
-        again = self.api("again", {"scan": "s1", "paths": edits["edited"]})
-        self.assertEqual(([(r["finding"]["id"], r["finding"]["action"]) for r in again["found"]], again["turn"]), ([("claude-generated-comment", "report")], 5))
+        self.assertEqual(([(r["finding"]["id"], r["finding"]["action"]) for r in done["found"]], done["turn"]), ([("claude-generated-comment", "report")], 5))
 
         # Without the phrases, everything is as it was before them.
-        self.api("restore", {"path": str(self.root), "backup": edits["backup"]})
-        self.api("again", {"scan": "s1", "paths": edits["edited"]})
+        self.assertEqual(self.api("restore", {"path": str(self.root), "backup": done["backup"], "scan": "s1"})["turn"], 6)
         self.phrases()
         self.look()
         self.assertEqual(self.results(), [("a.md", 1, "gemini-generated-comment", ""), ("d.md", 1, "claude-generated-comment", ""), ("d.md", 3, "grok-generated-comment", "")])
@@ -503,7 +520,7 @@ class ServerTests(ServerTest):
         findings = self.scan()[-1]["findings"]
         everything = {"scan": "s1", "selected": list(range(len(findings)))}
         preview = self.api("preview", everything)
-        self.assertEqual(preview["moves"], [{"path": "CLAUDE.md", "files": 1}])
+        self.assertEqual(preview["moves"], [{"path": "CLAUDE.md", "files": 1, "lock": None}])
         self.assertEqual([(e["path"], e["diff"]) for e in preview["edits"]], [("a.py", [
             {"kind": "-", "line": 1, "text": "# Generated by Grok", "part": None}, {"kind": " ", "line": 2, "text": "x = 1", "part": None}])])
         self.assertEqual(preview["kept"], [["b.py", "the text is part of the code"]])
@@ -518,6 +535,170 @@ class ServerTests(ServerTest):
         self.assertEqual((self.root / "a.py").read_text(), "# Generated by Grok\nx = 1\n")
         for selected in ([5], [-1], ["0"], [True], "0"):
             self.api("clean", {"scan": "s1", "selected": selected}, 400)
+
+    # How far that is
+
+    def many(self, count=40):
+        """A project with that many files to edit, one to move and one that is left alone. Returns the results."""
+        self.write({f"d{i % 4}/{i:03}.py": f"# Generated by Grok\nx = {i}  # Generated by Qwen\n" for i in range(count)})
+        self.write({"CLAUDE.md": "notes", "z/kept.py": 'T = """\n# Generated by Grok\n"""\n'})
+        return self.scan()[-1]["findings"]
+
+    def follow(self, name, body):
+        """All messages of the scanner, and the last one."""
+        with mock.patch.object(cleaner.Progress, "PAUSE", 0):
+            status, content = self.post(name, body)
+        self.assertEqual(status, 200, content)
+        *messages, last = [json.loads(line) for line in content.splitlines()]
+        self.assertEqual({m["type"] for m in messages} | {last["type"]}, {"progress", "done"} if messages else {"done"})
+        shares = [m["share"] for m in messages if m["share"] is not None]
+        self.assertEqual((shares, shares[-1:]), (sorted(shares), [1]))
+        return messages, last
+
+    @staticmethod
+    def folders_of(messages):
+        """How far each folder was at the end, after making sure that it never went back."""
+        rows = [m["folders"]["rows"] for m in messages]
+        for before, after in zip(rows, rows[1:]):
+            assert [row[:2] for row in before] == [row[:2] for row in after]
+            assert all(a[2] >= b[2] and a[3] >= b[3] and a[1] >= a[2] + a[3] for b, a in zip(before, after)), (before, after)
+        assert messages[-1]["share"] < 1 or all(files == done + left for _, files, done, left in rows[-1]), rows[-1]
+        return messages[-1]["folders"]["above"], rows[-1]
+
+    def test_the_page_sees_how_far_it_is(self):
+        findings = self.many()
+        files = sorted({f["path"] for f in findings})
+        everything = {"scan": "s1", "selected": list(range(len(findings)))}
+        messages, review = self.follow("preview", everything)
+        self.assertEqual((messages[0]["steps"], {m["step"] for m in messages}), (["lists", "check"], {"lists", "check"}))
+        folders = [["", 1, 1, 0], *(["d%d/" % i, 10, 10, 0] for i in range(4))]
+        self.assertEqual((self.folders_of(messages), len(review["edits"])), (("", [*folders, ["z/", 1, 0, 1]]), 40))
+
+        messages, done = self.follow("clean", everything)
+        self.assertEqual((messages[0]["steps"], list(dict.fromkeys(m["step"] for m in messages))), (["copy", "change", "move"],) * 2)
+        self.assertEqual(self.folders_of(messages), ("", [*folders[1:], folders[0], ["z/", 1, 0, 1]]))  # in the order of the work
+        self.assertEqual({row[2] for m in messages if m["step"] == "copy" for row in m["folders"]["rows"]}, {0}, "only saved, not cleaned yet")
+        self.assertTrue(next(m for m in messages if m["step"] == "change")["share"] < 0.1, "saving the originals takes less time than changing them")
+        self.assertEqual((len(done["edited"]), done["moved"], done["stopped"], done["found"][0]["finding"]["path"] if done["found"] else None), (40, ["CLAUDE.md"], False, None))
+        self.assertEqual(self.results(), [("z/kept.py", 2, "grok-generated-comment", "")])
+
+        messages, back = self.follow("restore", {"path": str(self.root), "backup": done["backup"], "scan": "s1"})
+        self.assertEqual((messages[0]["steps"], self.folders_of(messages), len(back["found"])), (["back"], ("", [*folders[1:], folders[0]]), 81))
+        self.assertEqual(self.results(), [(f["path"], f["line"], f["id"], "") for f in findings])
+        messages, _ = self.follow("replace", {"scan": "s1", "paths": [*files[2:10], "z/kept.py"], "words": "Generated", "by": "Written"})
+        self.assertEqual((messages[0]["steps"], self.folders_of(messages)), (["find", "copy", "change"], ("", [["d0/", 8, 8, 0], ["z/", 1, 1, 0]])))
+
+    def test_the_folders_in_the_chart(self):
+        def rows(paths, done=(), left=()):
+            folders = server._Folders(paths)
+            folders.count(list(done), True)
+            folders.count(list(left), False)
+            return tuple(folders.told().values())
+        self.assertEqual(rows([]), ("", []))
+        self.assertEqual(rows(["a.py", "b/c.py", "b/d/", ".claude/"], ["b/d/", ".claude/"], ["a.py"]), ("", [["", 2, 1, 1], ["b/", 2, 1, 0]]))
+        self.assertEqual(rows(["x/ab/1", "x/ac/2/", "x/ac/d/3", "x/e/"]), ("x/", [["ab/", 1, 0, 0], ["ac/", 2, 0, 0], ["", 1, 0, 0]]))
+        self.assertEqual(rows(["x/y/1", "x/y/2"], ["x/y/2"]), ("x/y/", [["", 2, 1, 0]]))
+        many = [f"{chr(97 + i)}/{n}" for i in range(12) for n in range(i % 5 + 1)]
+        above, told = rows(many, many[:20], many[20:])
+        self.assertEqual((len(told), told[-1][0], sum(row[1] for row in told), sum(row[2] for row in told), sum(row[3] for row in told)), (8, None, len(many), 20, len(many) - 20))
+        self.assertEqual([row[0] for row in told[:-1]], sorted(row[0] for row in told[:-1]))
+
+    def test_the_review_is_not_worked_out_twice(self):
+        self.many(3)
+        body, plan = {"scan": "s1", "selected": [1, 2, 3]}, cleaner.plan
+        with mock.patch.object(cleaner, "plan", side_effect=plan) as planned:
+            self.api("preview", body)
+            self.write({"d0/000.py": "x = 'mine'\n"})
+            done = self.api("clean", body)
+            self.assertEqual((planned.call_count, done["edited"], done["kept"]), (1, ["d1/001.py"], [["d0/000.py", "changed in the meantime"]]))
+            self.assertEqual((self.root / "d0/000.py").read_text(), "x = 'mine'\n")
+            self.assertIsNone(self.server.scans["s1"].reviewed)
+            self.api("restore", {"path": str(self.root), "backup": done["backup"], "scan": "s1"})
+
+            self.api("preview", {**body, "selected": [3, 4]})
+            self.api("clean", {**body, "selected": [3]})  # something else than what was reviewed
+            self.assertEqual(planned.call_count, 3)
+            self.api("preview", {**body, "selected": [5]})
+            self.api("cancel", {"scan": "s1"})
+            self.assertIsNone(self.server.scans["s1"].reviewed)
+            self.api("preview", {**body, "selected": [5]})
+            self.api("again", {"scan": "s1", "paths": ["d1/001.py"]})  # the numbers may stand for something else now
+            self.api("clean", {**body, "selected": [5]})
+            self.assertEqual(planned.call_count, 6)
+
+    def slow(self, name):
+        """Let one function of the cleaner take longer."""
+        real = getattr(cleaner, name)
+        patch = mock.patch.object(cleaner, name, lambda *args, **more: time.sleep(0.005) or real(*args, **more))
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def test_stop(self):
+        before = self.many(120)
+        everything = {"selected": list(range(len(before)))}
+        for name in ("_plan_edit", "_overwrite"):
+            self.slow(name)
+        response = self.start("preview", everything)
+        self.assertEqual(self.until(response, "check", 5)["type"], "progress")
+        self.api("stop", {"work": "somebody else's"})
+        self.api("stop", {"work": "w1"})
+        last = json.loads(response.read().splitlines()[-1])
+        self.assertEqual((last["type"], last["stopped"], last["backup"]), ("done", True, None))
+        self.assertEqual(self.api("backups", {"path": str(self.root)})["backups"], [])
+
+        response = self.start("clean", everything)
+        self.assertEqual(self.until(response, "change", 10)["type"], "progress")
+        self.api("stop", {"work": "w1"})
+        last = json.loads(response.read().splitlines()[-1])
+        self.assertTrue(last["stopped"])
+        self.assertTrue(10 <= len(last["edited"]) < 120, len(last["edited"]))
+        self.assertEqual((last["moved"], self.server.works), ([], {}))
+        # The results fit what is in the files, although it was stopped.
+        shown = self.results()
+        self.assertEqual({path for path, *_ in shown}, {f["path"] for f in before}.difference(last["edited"]))
+        self.assertEqual(shown, [(f["path"], f["line"], f["id"], "") for f in self.scan(id="s2")[-1]["findings"]])
+        self.api("restore", {"path": str(self.root), "backup": last["backup"], "scan": "s1"})
+        self.assertEqual(self.scan(id="s3")[-1]["findings"], before)
+
+    def test_closing_the_page_in_the_meantime(self):
+        """Working something out for the page ends with it. But what the user has asked for is done."""
+        found = self.many(120)
+        for name in ("_plan_edit", "_overwrite"):
+            self.slow(name)
+        for name, step in (("preview", "check"), ("clean", "check")):
+            response = self.start(name, {"selected": list(range(len(found)))})
+            self.assertEqual(self.until(response, step, 5)["type"], "progress")
+            response.fp.raw._sock.shutdown(socket.SHUT_RDWR)
+            response.close()
+            deadline = time.monotonic() + 8
+            while self.server.works and time.monotonic() < deadline:
+                time.sleep(0.02)
+            self.assertEqual(self.server.works, {})
+            self.assertEqual(len(self.results()), 1 if name == "clean" else len(found))
+        with self.server.changing:
+            self.assertEqual([b["edited"] for b in cleaner.backups(self.root)], [120])
+        self.assertEqual([f["path"] for f in self.scan()[-1]["findings"]], ["z/kept.py"])
+
+    def test_something_goes_wrong_in_the_middle(self):
+        self.many(3)
+        with mock.patch.object(cleaner, "_back_up", side_effect=cleaner.CleanError("nothing was changed, the disk is full")):
+            status, content = self.post("clean", {"scan": "s1", "selected": [1]})
+        self.assertEqual((status, json.loads(content.splitlines()[-1])), (200, {"type": "error", "message": "nothing was changed, the disk is full"}))
+        self.assertIn("no backup called", self.api("restore", {"path": str(self.root), "backup": "x"}, 400)["error"])
+
+    def test_an_older_backup_adds_to_the_results(self):
+        """What comes back was cleaned before this scan, which has never seen it."""
+        found = self.many(2)
+        self.write({".claude/agents/a.md": "", ".claude/settings.json": "{}"})
+        everything = [f["path"] for f in self.scan()[-1]["findings"]]
+        self.assertEqual(everything[0], ".claude/")
+        backup = self.api("clean", {"scan": "s1", "selected": list(range(len(everything)))})["backup"]
+        self.assertEqual([f["path"] for f in self.scan(id="s2")[-1]["findings"]], ["z/kept.py"])
+        back = self.api("restore", {"path": str(self.root), "backup": backup, "scan": "s2"})
+        self.assertEqual(sorted(r["finding"]["path"] for r in back["found"]), sorted(path for path in everything if path != "z/kept.py"))
+        self.assertEqual(len(everything), len(found) + 1)
+        folder = next(r["finding"] for r in back["found"] if r["finding"]["path"] == ".claude/")
+        self.assertEqual((folder["count"], folder["action"]), (2, "move"))
 
     def test_a_change_far_to_the_right_is_shown(self):
         words = "word " * 150
@@ -559,11 +740,15 @@ class ServerTests(ServerTest):
         self.write({"a.py": text, "SHA256SUMS": hashlib.sha256(text.encode()).hexdigest() + "  a.py\n"})
         self.scan()
         body = {"scan": "s1", "selected": [0]}
-        self.assertEqual(self.api("preview", body), {
-            "moves": [], "edits": [], "kept": [["a.py", "its checksum is recorded in SHA256SUMS"]], "pinned": 1, "all_lists": True})
-        self.assertEqual(self.api("clean", body)["edited"], [])
-        self.assertEqual(len(self.api("preview", {**body, "pinned": True})["edits"]), 1)
-        self.assertEqual(self.api("clean", {**body, "pinned": True})["edited"], ["a.py"])
+        reason = "its checksum is recorded in SHA256SUMS"
+        for _ in range(2):  # the second time, what was worked out for the review is not used
+            preview = self.api("preview", body)
+            [held] = preview.pop("held")
+            self.assertEqual(preview, {"moves": [], "edits": [], "kept": [["a.py", reason]], "all_lists": True})
+            self.assertEqual((held["path"], held["why"], held["count"], [row["kind"] for row in held["diff"]]), ("a.py", {"pinned": reason}, 1, ["-", " "]))
+            for insist in ([], ["locked"]):
+                self.assertEqual(self.api("clean", {**body, "insist": insist})["edited"], [])
+        self.assertEqual(self.api("clean", {**body, "insist": ["pinned"]})["edited"], ["a.py"])
 
     def test_accepted_findings_stay_hidden(self):
         self.write({"a.py": "# Generated by Grok\n", "CLAUDE.md": ""})

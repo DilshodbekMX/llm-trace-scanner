@@ -29,6 +29,10 @@ function effect(f, { refused, lines = [] }) {
   return ["erase", gone > 1 ? `These ${gone} lines are removed.` : "The whole line is removed."];
 }
 
+/** What it takes to change a file that is read-only. */
+const unlocking = ({ own, owner }, f) => `The file is read-only${own ? "" : ` and belongs to ${owner}`}. ${f.action === "report" ? "You can still edit it" : "You can still clean or edit it"}${
+  own ? ", but are asked first." : ", and the system asks for your password then."}`;
+
 function content({ files, more, lines, binary, only_name: onlyName }) {
   const note = (text) => h("p", { className: "note" }, text);
   if (files) return h("div", { className: "code" }, files.map((file) => h("div", {}, h("span", {}, file))), more ? h("div", {}, h("span", {}, "and more")) : null);
@@ -60,10 +64,11 @@ export async function showDetail(node, index, { tick, hide, edit, step, close })
     h("p", { className: "kind" }, about(f)),
     ...[body].flat().filter(Boolean),
     ...(text ? [h("p", { className: "effect" }, icon(sign), text)] : []),
+    ...(context?.lock && !context.unfit ? [h("p", { className: "effect" }, icon("lock"), unlocking(context.lock, f))] : []),
     h("div", { className: "decide" },
       cleanable(index) ? h("label", {}, h("input", { type: "checkbox", "data-tick": index, checked: !scan.kept.has(index), onchange: (event) => tick([index], event.target.checked) }), "Clean this") : null,
-      context?.locked && h("span", { className: "note" }, `It cannot be edited here, because ${context.locked}.`),
-      context?.locked === null && h("button", { type: "button", title: "Edit the file here (E)", onclick: () => edit(index) }, icon("edit"), "Edit"),
+      context?.unfit && h("span", { className: "note" }, `It cannot be edited here, because ${context.unfit}.`),
+      context?.unfit === null && h("button", { type: "button", title: "Edit the file here (E)", onclick: () => edit(index) }, icon("edit"), "Edit"),
       h("button", { type: "button", title: "Adds this file and rule to .llmscanignore", onclick: () => hide(index) }, "Not a trace, hide it")),
     h("p", { className: "facts" }, h("span", {}, "Rule ", h("code", {}, f.id)), h("span", {}, sentence(`${f.confidence} confidence`).slice(0, -1)), h("span", {}, `Severity ${f.severity}`)));
   if (step) node.scrollTop = 0; // the last result may have been read to its end

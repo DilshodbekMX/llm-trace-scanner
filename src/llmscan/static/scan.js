@@ -158,8 +158,9 @@ function megabytes(done, total) {
   return `${amount((done / 1e6).toFixed(digits))} of ${amount((total / 1e6).toFixed(digits))} MB`;
 }
 
-function remaining(share) {
-  const spent = (Date.now() - job.reading) / 1000;
+/** How much longer it takes, in words that go on from others. */
+export function remaining(since, share) {
+  const spent = (Date.now() - since) / 1000;
   if (share < 0.02 || spent < 2) return "";
   const left = (spent * (1 - share)) / share;
   if (left < 5) return ", a few seconds left";
@@ -173,7 +174,7 @@ function showProgress({ path, share, found, ...p }) {
   const reading = share !== null, what = scan.opening ? "files that have changed" : "files";
   if (reading && !job.reading) job.reading = Date.now();
   $("percent").textContent = reading ? `${Math.floor(share * 100)}%` : "";
-  $("phase").textContent = reading ? `Reading ${what}${remaining(share)}` : `Listing ${what}`;
+  $("phase").textContent = reading ? `Reading ${what}${remaining(job.reading, share)}` : `Listing ${what}`;
   if (reading) $("bar").value = share;
   else $("bar").removeAttribute("value");
   if (reading && found.length) addTick(share, found.length);
@@ -215,8 +216,13 @@ function told({ elapsed, files_scanned: files, skipped: left, skipped_dirs: dirs
 
 /** Some files have changed. Look at them again, but not at everything else, which can take long. */
 export async function scanAgain(paths) {
-  const result = await ask("again", { scan: scan.id, paths });
-  inTurn(result.turn, () => replaceFindings(paths, result));
+  takeFiles(paths, await ask("again", { scan: scan.id, paths }));
+}
+
+/** What is in some files after they have changed. */
+export function takeFiles(paths, result) {
+  const all = new Set([...paths, ...result.found.map(({ finding }) => finding.path)]); // a folder may be back that has several results
+  inTurn(result.turn, () => replaceFindings([...all], result));
 }
 
 /** What has changed in the results after the user has added or removed a phrase. */

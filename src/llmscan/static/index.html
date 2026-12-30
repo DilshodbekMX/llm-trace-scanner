@@ -355,11 +355,12 @@
     <li><svg><use href="#i-undo"/></svg><p><b>Everything can be undone.</b> Originals go to <code>.llmscan-backup</code> inside the project before anything is changed. Undo puts them back.</p></li>
     <li><svg><use href="#i-code"/></svg><p><b>Code keeps working.</b> A Python file is left alone if removing the text would change what the code does. C, Java, JavaScript, HTML, CSS, SQL and similar files are left alone if it would change anything outside of their comments, and JSON files must still be valid.</p></li>
     <li><svg><use href="#i-sum"/></svg><p><b>Checksums stay right.</b> A file is left alone if its checksum is written down in the folder you scan, for example in <code>SHA256SUMS</code>, because changing it would break that check. You can allow it in the review.</p></li>
+    <li><svg><use href="#i-lock"/></svg><p><b>Read-only files stay as they are</b> until you allow it. If they belong to somebody else, the system asks for your password in a window of its own or in the terminal. The scanner does not get to see it.</p></li>
     <li><svg><use href="#i-file"/></svg><p><b>Papers keep their statement.</b> The text of a LaTeX document is only reported. Publishers ask authors to say which AI they used, so that sentence has to stay.</p></li>
     <li><svg><use href="#i-cut"/></svg><p><b>Patches still apply.</b> They are only reported. Without one of its lines a patch does not apply any more.</p></li>
     <li><svg><use href="#i-home"/></svg><p><b>Your home folder is never cleaned,</b> because it holds the settings of the AI tools you use.</p></li>
     <li><svg><use href="#i-git"/></svg><p><b>Git history is not rewritten.</b> Commit messages that already exist stay as they are.</p></li>
-    <li><svg><use href="#i-lock"/></svg><p><b>Nothing leaves this computer.</b> The page can only be opened from here, and nothing is sent anywhere. <span id="kept">The results of the last eight folders are kept in <code></code>, where other users cannot read them, so that you can come back to them without a new scan. The × next to a folder deletes them.</span></p></li>
+    <li><svg><use href="#i-system"/></svg><p><b>Nothing leaves this computer.</b> The page can only be opened from here, and nothing is sent anywhere. <span id="kept">The results of the last eight folders are kept in <code></code>, where other users cannot read them, so that you can come back to them without a new scan. The × next to a folder deletes them.</span></p></li>
   </ul>
 
   <h2>Keyboard</h2>
@@ -459,6 +460,31 @@
     <p class="facts"><span id="editor-saved" role="status"></span><span id="editor-position"></span><span id="editor-format"></span></p>
     <button type="button" id="editor-save" class="primary">Save <kbd>Ctrl S</kbd></button>
   </footer>
+</dialog>
+<dialog id="work" aria-labelledby="work-title" closedby="none">
+  <header><h2 id="work-title" tabindex="-1"></h2></header>
+  <div class="working">
+    <div id="work-ring" class="ring" role="progressbar" aria-labelledby="work-title" aria-valuemin="0" aria-valuemax="100">
+      <svg viewBox="0 0 100 100" aria-hidden="true"><circle cx="50" cy="50" r="42.5" pathLength="100"/><circle cx="50" cy="50" r="42.5" pathLength="100"/></svg>
+      <p class="middle" aria-hidden="true"><b id="work-share"></b><span id="work-unit"></span></p>
+    </div>
+    <div>
+      <ol id="work-steps"></ol>
+      <p id="work-note" class="note"></p>
+    </div>
+    <section id="work-folders" hidden>
+      <h3></h3>
+      <ul class="shares"></ul>
+    </section>
+    <p id="work-now" class="now mono"><span></span><b></b></p>
+    <div id="work-more" class="changes"></div>
+  </div>
+  <footer>
+    <p id="work-time"></p>
+    <div id="work-actions"></div>
+    <button type="button" id="work-stop">Stop</button>
+  </footer>
+  <p id="work-said" class="sr" role="status"></p>
 </dialog>
 </body>
 </html>

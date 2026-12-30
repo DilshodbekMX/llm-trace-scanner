@@ -541,6 +541,48 @@ dialog > footer button { min-height: 2.5rem; padding: 0 1.125rem; }
 #replace-form .check { display: flex; align-items: center; gap: 0.5rem; min-height: var(--height); cursor: pointer; }
 #replace-files { flex: 1; }
 
+/* Long work: how far it is, and what came of it */
+
+dialog:has(~ #work[open]) { visibility: hidden; } /* it is there again when the work is over */
+dialog:has(~ #work[open])::backdrop { background: none; }
+#work { width: min(46rem, 100vw - 2rem); --rest: var(--raised); }
+#work[data-kind="clean"] { --rest: var(--mark); } /* the traces that are still there */
+#work-title:focus { outline: none; }
+.working { display: grid; grid-template-columns: 11rem minmax(0, 1fr); gap: 1.5rem 2rem; overflow: auto; padding: 1.5rem; }
+.working > :nth-child(n + 3) { grid-column: 1 / -1; }
+.ring { display: grid; place-items: center; align-self: start; }
+.ring > * { grid-area: 1 / 1; }
+.ring svg { width: 100%; height: auto; stroke-width: 15; stroke-linecap: butt; transform: rotate(-90deg); }
+.ring circle { stroke: var(--rest); stroke-dasharray: 0 0 0 100; transition: stroke-dasharray 0.2s linear; }
+.ring circle:last-child { stroke: var(--done); }
+.ring .middle b { font-variant-numeric: tabular-nums; }
+.ring .middle svg { width: 2rem; height: 2rem; stroke-width: 1.6; transform: none; }
+#work-steps { display: grid; gap: 0.5rem; list-style: none; }
+#work-steps li { display: flex; align-items: center; gap: 0.75rem; min-height: 1.5rem; }
+#work-steps i { display: grid; place-items: center; flex: none; width: 1.125rem; height: 1.125rem; }
+#work-steps small { margin-left: auto; font-variant-numeric: tabular-nums; }
+#work-steps [data-state="next"] { color: var(--ink-2); }
+#work-steps [data-state="now"] { font-weight: 600; }
+#work-steps [data-state="next"] i::before { content: ""; width: 0.5rem; height: 0.5rem; border: 1.5px solid var(--control); border-radius: 50%; }
+#work-steps [data-state="now"] i::before { content: ""; width: 1rem; height: 1rem; border: 2px solid var(--raised); border-top-color: var(--ink); border-radius: 50%; animation: turn 0.9s linear infinite; }
+#work-steps :is([data-state="over"], [data-state="rest"]) i { width: 0.75rem; height: 0.75rem; border-radius: 3px; background: var(--done); }
+#work-steps [data-state="rest"] i { background: var(--left, var(--rest)); }
+#work:not([data-kind="clean"]) { --left: var(--control); }
+@keyframes turn { to { transform: rotate(1turn); } }
+#work-note:not(:empty) { margin-top: 0.875rem; text-wrap: pretty; }
+#work-folders h3 { margin-bottom: 0.625rem; }
+.shares { display: grid; grid-template-columns: fit-content(14rem) minmax(5rem, 1fr) auto; gap: 0.5rem 0.875rem; list-style: none; }
+.shares li { display: grid; grid-column: 1 / -1; grid-template-columns: subgrid; align-items: center; }
+.shares li > :first-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.shares b { justify-self: end; color: var(--ink-2); font-weight: 400; font-variant-numeric: tabular-nums; }
+.share { overflow: hidden; height: 0.625rem; border-radius: 4px; background: var(--rest); }
+.share i { display: block; height: 100%; background: var(--done); box-shadow: 2px 0 0 var(--page); transition: width 0.2s linear; }
+#work-more:empty { display: none; }
+#work-more { overflow: visible; padding: 0; }
+#work-actions { display: flex; gap: 0.75rem; }
+#work-actions:empty { display: none; }
+#work-time { font-variant-numeric: tabular-nums; }
+
 /* Editing a file */
 
 #editor { width: min(104rem, 100vw - 4rem); height: calc(100dvh - 4rem); }
@@ -773,7 +815,10 @@ dialog .notice { margin: 0; border-width: 0 0 1px; border-radius: 0; padding-lef
   .outcomes section, .outcomes dl > div, #dialog .changes { grid-template-columns: minmax(0, 1fr); }
   .outcomes section > p { padding-top: 0; }
   .card { padding: 1rem; }
-  dialog, dialog.narrow { width: calc(100vw - 1rem); max-height: calc(100dvh - 1rem); }
+  dialog, dialog.narrow, #work { width: calc(100vw - 1rem); max-height: calc(100dvh - 1rem); }
+  .working { grid-template-columns: minmax(0, 1fr); gap: 1.25rem; padding: 1rem; }
+  .ring { width: 10rem; justify-self: center; }
+  .shares { column-gap: 0.625rem; }
   dialog > footer { flex-wrap: wrap; }
   :is(#editor, #replace) { width: calc(100vw - 1rem); height: calc(100dvh - 1rem); }
   #editor > header, dialog .notice, #find { padding-left: 1rem; }
@@ -818,7 +863,7 @@ dialog .notice { margin: 0; border-width: 0 0 1px; border-radius: 0; padding-lef
 @media (forced-colors: active) {
   input[type="checkbox"] { appearance: auto; }
   input[type="checkbox"]::before { display: none; }
-  .facet > i, .ticks i, :is(.stack, .key, .length, .legend, .tip) i, progress::-webkit-progress-value, mark { forced-color-adjust: none; }
+  .facet > i, .ticks i, :is(.stack, .key, .length, .legend, .tip, .share, #work-steps) i, .share, progress::-webkit-progress-value, mark { forced-color-adjust: none; }
   .written textarea { forced-color-adjust: none; color: CanvasText; }
 }
 :root { view-transition-name: none; } /* only the form moves, so everything else can be clicked at once */

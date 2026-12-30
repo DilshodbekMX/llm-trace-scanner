@@ -13,9 +13,9 @@ from bisect import bisect_left
 from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Callable, Iterable, Optional
+from typing import Any, Callable, Collection, Iterable, Optional
 
-from llmscan import cleaner, config, engine
+from llmscan import cleaner, config, engine, unlock
 from llmscan.cleaner import CleanError
 from llmscan.matcher import LATEX, PATCHES, Finder, Match, decode, remove
 
@@ -29,15 +29,23 @@ _NAMES = {"utf-8": "UTF-8", "utf-8-sig": "UTF-8 with BOM", "latin-1": "not UTF-8
 _ENDS = {"\n": "LF", "\r\n": "CRLF", "\r": "CR"}
 
 
-def locked(path: Path) -> Optional[str]:
-    """Why a file cannot be edited here."""
+def unfit(path: Path) -> Optional[str]:
+    """Why a file cannot be edited here. One that is only read-only can be, once the user has allowed it."""
     if path.is_dir():
         return "it is a folder"
     if path.is_symlink() or not path.is_file():
         return "it is no longer there"
     if path.stat().st_size > MAX_SIZE:
         return f"it is larger than {MAX_SIZE >> 20} MB"
-    return None if os.access(path, os.W_OK) else "it is read-only"
+    try:
+        unlock.lock_of(path)
+    except OSError as e:
+        return str(e)
+    return None
+
+
+def _in_words(lock: unlock.Lock) -> str:
+    return "is read-only" if lock.own else f"is read-only and belongs to {lock.owner}, so the system will ask for your password"
 
 
 def version(data: bytes) -> str:
@@ -47,7 +55,7 @@ def version(data: bytes) -> str:
 def read(root: Path, rel: str, expected: Optional[str] = None) -> bytes:
     """A file that can be edited, which has to be in the expected version."""
     path = cleaner.locate(root, rel)
-    reason = locked(path)
+    reason = unfit(path)
     data = b"" if reason else path.read_bytes()
     if reason or engine.is_binary(data):
         raise CleanError(f"{rel} cannot be edited here, because {reason or 'it is not a text file'}")
@@ -153,19 +161,24 @@ def cut(rel: str, text: str, options: engine.Options, start: int) -> dict:
     return {"start": at(first), "end": at(len(text) - last), "text": after[first:len(after) - last]}
 
 
-def save(root: Path, rel: str, text: str, expected: str, anyway: bool = False) -> dict:
-    """Save an edited text and make a backup of the file. If something speaks against it, return that and only save when told to."""
+def save(root: Path, rel: str, text: str, expected: str, anyway: bool = False, unlocked: bool = False,
+         helper: Optional[unlock.Root] = None) -> dict:
+    """Save an edited text and make a backup of the file. If something speaks against it, return that and only save when told to.
+
+    When the user has allowed to change a read-only file once, it is "unlocked" from then on. The files of somebody else need a helper.
+    """
     cleaner.check_root(root)
     data = read(root, rel, expected)
     after = encoded(data, text)
     if after == data:
         return {"backup": None, "version": expected}
-    where = cleaner.recorded_beside(root, rel, data)
+    where, lock = cleaner.recorded_beside(root, rel, data), unlock.lock_of(root / rel)
     pinned = where and {"text": f"Its checksum is recorded in {where}, and a check against it will fail after this", "line": None}
-    problems = [problem for problem in (broken(rel, data, after), pinned) if problem]
+    locked = lock and not unlocked and {"text": f"This file {_in_words(lock)}", "line": None, "lock": True}
+    problems = [problem for problem in (broken(rel, data, after), pinned, locked) if problem]
     if problems and not anyway:
         return {"problems": problems}
-    outcome = cleaner.apply(cleaner.Plan(root, edits=[cleaner.Edit(rel, data, after, 0)]))
+    outcome = cleaner.apply(cleaner.Plan(root, edits=[cleaner.Edit(rel, data, after, 0, lock)]), helper=helper)
     if not outcome.edited:
         raise CleanError(f"the file was not saved: {outcome.kept[0][1]}")
     return {"backup": outcome.backup, "version": version(after)}
@@ -191,13 +204,21 @@ class Replacement:
         after, count = re.subn(re.escape(self.words), lambda _: self.by, text, flags=0 if self.exact else re.IGNORECASE)
         if not count:
             return None
-        reason = after != text and locked(path)
+        if after == text:
+            return cleaner.Edit(rel, data, data, count)
+        reason = unfit(path)
         if reason:
             raise CleanError(reason)
-        return cleaner.Edit(rel, data, cleaner.encode(after, encoding), count)
+        return cleaner.Edit(rel, data, cleaner.encode(after, encoding), count, unlock.lock_of(path))
 
     def caution(self, root: Path, edit: cleaner.Edit) -> Optional[str]:
         """Why someone should look at a change before it is made."""
+        what = self._danger(root, edit)
+        if not edit.lock:
+            return what
+        return f"{what}. The file {_in_words(edit.lock)}" if what else f"it {_in_words(edit.lock)}"
+
+    def _danger(self, root: Path, edit: cleaner.Edit) -> Optional[str]:
         suffix = os.path.splitext(edit.path)[1].lower()
         problem = cleaner.objection(suffix, edit.before, edit.after, decode(edit.before)[0], [])
         if problem:
@@ -209,17 +230,31 @@ class Replacement:
         where = cleaner.recorded_beside(root, edit.path, edit.before, self.lists)
         return where and f"its checksum is recorded in {where}, and a check against it will fail after this"
 
-    def apply(self, root: Path, files: Iterable[str]) -> tuple[cleaner.Outcome, int]:
-        """Replace the words in these files after making a backup. Also returns how many times."""
+    def apply(self, root: Path, files: Iterable[str], insist: Collection[str] = (), *, helper: Optional[unlock.Root] = None,
+              then: Optional[Callable[[list[str]], None]] = None, **watch: Any) -> tuple[cleaner.Outcome, int]:
+        """Replace the words in these files after making a backup. Also returns how many times. It can be watched like any cleaning.
+
+        Files that are read-only stay as they are, unless the user insists.
+        """
         cleaner.check_root(root)
-        plan = cleaner.Plan(root)
-        for rel in files:
+        plan, progress = cleaner.Plan(root), cleaner.Progress(**watch)
+        sizes = {rel: cleaner.size_of(root, rel) for rel in files}
+        progress.begin("find", sizes)
+        for rel in sizes:
+            progress.go_on()
+            progress.at(rel)
             try:
                 edit = self.edit(root, rel)
+                if edit and edit.lock and cleaner.LOCKED not in insist:
+                    raise CleanError(str(edit.lock))
                 if edit and edit.after != edit.before:
                     plan.edits.append(edit)
             except (CleanError, OSError) as e:
                 plan.kept.append((rel, str(e)))
-        outcome = cleaner.apply(plan)
+                progress.leave(rel)
+            else:
+                progress.finish(rel)
+        progress.end()
+        outcome = cleaner.apply(plan, helper=helper, then=then, **watch)
         done = set(outcome.edited)
         return outcome, sum(edit.count for edit in plan.edits if edit.path in done)

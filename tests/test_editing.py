@@ -78,7 +78,7 @@ class EditingTests(ProjectTest):
             with self.assertRaisesRegex(cleaner.CleanError, reason):
                 editing.read(self.root, name)
         if os.geteuid():
-            self.assertEqual(editing.locked(self.root / "locked.txt"), "it is read-only")
+            self.assertIsNone(editing.unfit(self.root / "locked.txt"))
 
     def test_an_edit_that_breaks_a_file(self):
         for name, before, after, line in (

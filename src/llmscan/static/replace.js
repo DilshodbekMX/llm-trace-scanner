@@ -1,12 +1,12 @@
 // Replacing words in many files at once, after a look at what would change.
 
-import { $, amount, complain, h, icon, notice, plural, sentence, split } from "./dom.js";
-import { ask } from "./api.js";
+import { $, amount, complain, h, icon, plural, sentence, split } from "./dom.js";
 import { codeLines } from "./detail.js";
 import { filePaths, openFinding } from "./results.js";
-import { editedFile, fileList, lookAgain, part, reasons, restore } from "./review.js";
+import { editedFile, fileList, part, tell } from "./review.js";
 import { follow } from "./scan.js";
 import { narrowed, scan } from "./state.js";
+import { dismiss, work } from "./work.js";
 
 const PAUSE = 400; // ms without a key until the files are looked through
 const OPEN = 10; // files whose changes are shown at once
@@ -111,15 +111,20 @@ function showCounts() {
 }
 
 async function replace() {
+  const [doing, did, unit] = by.value ? ["Replacing", "Replaced", "changed"] : ["Removing", "Removed", "changed"];
   go.disabled = true;
-  go.textContent = by.value ? "Replacing" : "Removing";
+  go.textContent = doing;
   try {
-    const { root, backup, edited, count, kept } = await ask("replace", request(files.filter(isTicked).map(({ path }) => path)));
-    await lookAgain(edited);
+    // Files that are read-only are among them only if the user has ticked them.
+    const result = await work("replace", { ...request(files.filter(isTicked).map(({ path }) => path)), insist: ["locked"] }, { heading: `${doing} words`, unit, kind: "clean", names: { change: "Change the files" } });
+    const { backup, edited, count, kept, stopped } = result;
+    if (stopped && !backup) {
+      dismiss();
+      return showCounts();
+    }
     dialog.close();
-    notice(edited.length ? `${by.value ? "Replaced" : "Removed"} ${plural(count, "place")} in ${plural(edited.length, "file")}.${kept.length ? ` ${plural(kept.length, "file")} left alone:` : ""}` : "Nothing was changed:", {
-      bad: !edited.length, list: reasons(kept), actions: backup ? [{ label: "Undo", run: () => restore(root, backup) }] : [],
-    });
+    tell(result, { did: edited.length ? `${did} ${plural(count, "place")} in ${plural(edited.length, "file")}.` : "", unit, heading: `${did} ${plural(count, "place")}`,
+      lines: [[edited.length, "file changed", "files changed"], [kept.length, "left alone", "left alone", true]] });
   } catch (error) {
     complain(error);
     showCounts();

@@ -3,35 +3,74 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import os
 import shlex
 import shutil
+import signal
 import sys
 from pathlib import Path
-from typing import Callable, Optional
+from typing import Any, Callable, Iterator, Optional
 
-from llmscan import __version__, cleaner, config, engine, git, report
+from llmscan import __version__, cleaner, config, engine, git, report, unlock
+from llmscan.cleaner import LOCKED, PINNED
 from llmscan.rules import CONFIDENCE, FILENAME_RULES, PATH_RULES, SEVERITY, TEXT_RULES, TOOLS
 
-OK, FOUND, ERROR = 0, 1, 2
+OK, FOUND, ERROR, STOPPED = 0, 1, 2, 130
+
+STEPS = {"lists": "Looking for recorded checksums", "check": "Working out the changes", "copy": "Saving the originals",
+         "change": "Cleaning", "move": "Moving files", "back": "Putting files back"}
 
 
 class _Progress:
-    """One line on the terminal that shows the scan is alive. Silent when the output goes to a file."""
+    """One line on the terminal that shows how far it is. Silent when the output goes to a file."""
+
+    WIDTH = 20
 
     def __init__(self) -> None:
         self.active = sys.stderr.isatty()
+        try:
+            self.full, self.empty = "\u2588\u2591".encode(sys.stderr.encoding or "ascii") and "\u2588\u2591"
+        except (UnicodeEncodeError, LookupError):
+            self.full, self.empty = "#."
 
     def __call__(self, p: dict) -> None:
-        if self.active:
-            files = f"{p['files_done']:,} of {p['files_listed']:,} files" if p["share"] is not None else f"listing {p['files_listed']:,} files"
-            line = f"{files}, {report.plural(p['findings'], 'trace')}  {report.printable(p['path'])}"
-            print("\r\033[K" + line[:shutil.get_terminal_size().columns - 1], end="", file=sys.stderr, flush=True)
+        if not self.active:
+            return
+        parts = [STEPS[p["step"]]] if "step" in p else []
+        if p["share"] is not None:
+            done = int(p["share"] * self.WIDTH)
+            parts += [self.full * done + self.empty * (self.WIDTH - done), f"{int(p['share'] * 100):3}%", f"{p['files_done']:,} of {p['files_listed']:,} files"]
+        elif "step" not in p:
+            parts.append(f"Listing {p['files_listed']:,} files")
+        if "findings" in p:
+            parts.append(report.plural(p["findings"], "trace"))
+        line = "  ".join([*parts, report.printable(p["path"])])
+        print("\r\033[K" + line[:shutil.get_terminal_size().columns - 1], end="", file=sys.stderr, flush=True)
 
     def done(self) -> None:
         if self.active:
             print("\r\033[K", end="", file=sys.stderr, flush=True)
+
+
+@contextlib.contextmanager
+def _watched(changes: bool = True) -> Iterator[dict[str, Any]]:
+    """Show how far the work is. While files are changed, Ctrl+C ends it after the file that it is at."""
+    progress, asked = _Progress(), []
+    before = signal.signal(signal.SIGINT, lambda *_: asked.append(True)) if changes else None
+    try:
+        yield {"on_progress": progress, "cancelled": lambda: bool(asked)}
+    finally:
+        if changes:
+            signal.signal(signal.SIGINT, before)
+        progress.done()
+
+
+def _permission(root: Path) -> unlock.Root:
+    """Have the system ask for the password in this terminal, or in a window of its own if there is none."""
+    print("Some of these files belong to somebody else, so the system asks for your password. This program does not get to see it.", flush=True)
+    return unlock.Root.ask(root, first=unlock.TERMINAL)
 
 
 def _target(path: str) -> tuple[Path, Optional[list[str]]]:
@@ -98,6 +137,10 @@ def cmd_diff(args: argparse.Namespace) -> int:
     return _show(args, _scan(args, changed=True)[0])
 
 
+def _lock(change: "cleaner.Edit | cleaner.Move") -> list[str]:
+    return [str(change.lock)] if change.lock else []
+
+
 def _print_plan(plan: cleaner.Plan, diffs: bool) -> None:
     color = _use_color(sys.stdout)
 
@@ -109,12 +152,12 @@ def _print_plan(plan: cleaner.Plan, diffs: bool) -> None:
     if plan.moves:
         print(f"Moved to the backup ({len(plan.moves):,})")
         for move in plan.moves:
-            print(f"  {report.printable(move.path)}" + (f"  {report.plural(move.files, 'file')}" if move.path.endswith("/") else ""))
+            print("  " + "  ".join([report.printable(move.path), *([report.plural(move.files, "file")] if move.path.endswith("/") else []), *_lock(move)]))
         print()
     if plan.edits:
         print(f"Edited, originals go to the backup ({len(plan.edits):,})")
         for edit in plan.edits:
-            print(f"  {report.printable(edit.path)}  {report.plural(edit.count, 'trace')}")
+            print("  " + "  ".join([report.printable(edit.path), report.plural(edit.count, "trace"), *_lock(edit)]))
             if diffs:
                 for line in edit.diff():
                     print("    " + paint(line))
@@ -138,11 +181,17 @@ def cmd_clean(args: argparse.Namespace) -> int:
     root, _ = _target(args.path)
     cleaner.check_root(root)
     result, options = _scan(args)
-    plan = cleaner.plan(root, cleaner.cleanable(result, args.sentences), options, checksums={} if args.pinned else None)
+    with _watched(changes=False) as watch:
+        plan = cleaner.plan(root, cleaner.cleanable(result, args.sentences), options, checksums={} if args.pinned else None, **watch)
+    plan = plan.insist({*([PINNED] if args.pinned else []), *([LOCKED] if args.unlock else [])})
     _print_plan(plan, diffs=args.dry_run)
-    if plan.pinned:
-        print(f"{report.plural(plan.pinned, 'file')} left alone because changing them breaks a checksum that is written down. "
+    pinned, locked = plan.count_held(PINNED), plan.count_held(LOCKED)
+    if pinned:
+        print(f"{report.plural(pinned, 'file')} left alone because changing them breaks a checksum that is written down. "
               "Add --pinned to clean them anyway.\n")
+    if locked:
+        password = " The system will ask for your password." if plan.insist({PINNED, LOCKED}).needs_password else ""
+        print(f"{report.plural(locked, 'item')} left alone because you can only read them. Add --unlock to clean them anyway.{password}\n")
     if plan and not plan.all_lists:
         print("The project is too large to look for recorded checksums in all of it, so these changes may break one.\n")
     inside = 0 if args.sentences else len(cleaner.cleanable(result, True)) - len(cleaner.cleanable(result))
@@ -160,14 +209,29 @@ def cmd_clean(args: argparse.Namespace) -> int:
         if not _confirm("Clean?"):
             print("Nothing was changed.")
             return OK
-    outcome = cleaner.apply(plan)
+    helper = None
+    if plan.needs_password:
+        try:
+            helper = _permission(root)
+        except unlock.NotAllowed as e:
+            raise cleaner.CleanError(f"nothing was changed, because {e}") from None
+    try:
+        with _watched() as watch:
+            outcome = cleaner.apply(plan, helper=helper, **watch)
+    except cleaner.Stopped:
+        print("Stopped. Nothing was changed.")
+        return STOPPED
+    finally:
+        if helper:
+            helper.close()
     failed = outcome.kept[len(plan.kept):]
-    print(f"Moved {report.plural(len(outcome.moved), 'item')} and edited {report.plural(len(outcome.edited), 'file')}.")
+    print(f"{'Stopped. Until then, it moved' if outcome.stopped else 'Moved'} {report.plural(len(outcome.moved), 'item')} "
+          f"and edited {report.plural(len(outcome.edited), 'file')}.")
     for path, reason in failed:
         print(f"  {report.printable(path)} was left alone: {reason}")
     if outcome.backup:
         print(f"To undo this: llm-scan restore {shlex.quote(args.path)} {outcome.backup}")
-    return FOUND if failed else OK
+    return STOPPED if outcome.stopped else FOUND if failed else OK
 
 
 def cmd_restore(args: argparse.Namespace) -> int:
@@ -180,11 +244,25 @@ def cmd_restore(args: argparse.Namespace) -> int:
         for backup in found:
             print(f"{backup['id']}  {report.plural(backup['moved'], 'item')} moved, {report.plural(backup['edited'], 'file')} edited")
         return OK
-    outcome = cleaner.restore(root, args.backup or found[0]["id"])
-    print(f"Put back {report.plural(len(outcome.moved), 'item')} and {report.plural(len(outcome.edited), 'edited file')} from {outcome.backup}.")
+    backup, helper = args.backup or found[0]["id"], None
+    if cleaner.restoring_needs_password(root, backup):
+        try:
+            helper = _permission(root)
+        except unlock.NotAllowed as e:
+            print(f"These files stay as they are, because {e}.")
+    try:
+        with _watched() as watch:
+            outcome = cleaner.restore(root, backup, helper=helper, **watch)
+    finally:
+        if helper:
+            helper.close()
+    print(f"{'Stopped. Until then, it put' if outcome.stopped else 'Put'} back {report.plural(len(outcome.moved), 'item')} "
+          f"and {report.plural(len(outcome.edited), 'edited file')} from {backup}.")
     for path, reason in outcome.kept:
         print(f"  {report.printable(path)} was left alone: {reason}")
-    return FOUND if outcome.kept else OK
+    if outcome.stopped:
+        print("The rest is still in the backup. Run the same command again to go on.")
+    return STOPPED if outcome.stopped else FOUND if outcome.kept else OK
 
 
 def cmd_baseline(args: argparse.Namespace) -> int:
@@ -260,6 +338,7 @@ def build_parser() -> argparse.ArgumentParser:
     clean.add_argument("--dry-run", action="store_true", help="show every change without making it")
     clean.add_argument("--sentences", action="store_true", help="also cut the tool's name out of sentences that say other things too")
     clean.add_argument("--pinned", action="store_true", help="also change files whose checksum is recorded in the project")
+    clean.add_argument("--unlock", action="store_true", help="also change files that you can only read; if they belong to somebody else, the system asks for your password")
     clean.add_argument("-y", "--yes", action="store_true", help="do not ask first")
 
     restore = command("restore", cmd_restore, "Undo a clean.", scans=False)
@@ -287,7 +366,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         return ERROR
     except KeyboardInterrupt:
         print("\nStopped.", file=sys.stderr)
-        return 130
+        return STOPPED
 
 
 if __name__ == "__main__":

@@ -7,6 +7,7 @@ import { area, caret, field, fillField, goTo, insert, onField, placeOf, refit } 
 import { closeFind, isFinding, openFind, search, showCount } from "./find.js";
 import { scanAgain } from "./scan.js";
 import { filter, scan } from "./state.js";
+import { askedFor, dismiss, work } from "./work.js";
 
 const PAUSE = 400; // ms without a key until the text is checked
 
@@ -19,14 +20,14 @@ export async function edit(index) {
   const { path, line, column, confidence } = scan.findings[index];
   const opened = await ask("edit", { scan: scan.id, path }).catch(complain);
   if (!opened || dialog.open) return;
-  const { text, marks, more, version, encoding, line_ends: ends } = opened;
+  const { text, marks, more, version, encoding, line_ends: ends, lock } = opened;
   // Names that prove nothing are only marked when the list shows them too.
   const shown = (mark) => !mark.confidence || mark.confidence === confidence || filter.sure.has(mark.confidence);
-  file = { scan: scan.id, root: scan.root, path, version, saved: text, shown, more, marked: false, problem: null, backups: [] };
+  file = { scan: scan.id, root: scan.root, path, version, saved: text, shown, more, lock, unlocked: false, marked: false, problem: null, backups: [] };
   fillField(text, marks.filter(shown));
   area.ariaLabel = `Text of ${path}`;
   $("editor-path").replaceChildren(...pathParts(path));
-  $("editor-format").textContent = [encoding, ends].filter(Boolean).join(", ");
+  $("editor-format").textContent = [lock && "read-only", encoding, ends].filter(Boolean).join(", ");
   $("editor-changes").replaceChildren();
   $("find").hidden = true;
   showPart("text");
@@ -155,8 +156,9 @@ async function save(anyway = false) {
   if (mine.saving || text === mine.saved) return text === mine.saved;
   mine.saving = true;
   showState();
+  if (mine.lock && !mine.lock.own && (anyway || mine.unlocked)) notice(askedFor());
   try {
-    const { problems, backup, version } = await ask("write", { scan: mine.scan, path: mine.path, text, version: mine.version, anyway });
+    const { problems, backup, version } = await ask("write", { scan: mine.scan, path: mine.path, text, version: mine.version, anyway, unlocked: mine.unlocked });
     if (problems) {
       const at = problems.find((problem) => problem.line);
       notice(problems.map((problem) => sentence(at === problem ? `Line ${amount(at.line)}: ${at.text}` : problem.text)).join(" "), { bad: true, actions: [
@@ -166,7 +168,7 @@ async function save(anyway = false) {
       return false;
     }
     clearNotices();
-    Object.assign(mine, { saved: text, version });
+    Object.assign(mine, { saved: text, version, unlocked: true });
     if (backup) mine.backups.push(backup);
     await scanAgain([mine.path]);
     if (comparing()) checkSoon(0);
@@ -199,13 +201,15 @@ function leave() {
 async function undo({ scan: id, root, path, backups }) {
   try {
     for (const backup of backups.reverse()) {
-      const { kept } = await ask("restore", { path: root, backup });
-      if (kept.length) throw new Error(`${path} was not put back: ${kept[0][1]}.`);
+      const { kept, stopped } = await work("restore", { path: root, backup }, { heading: "Undoing the changes", unit: "put back" });
+      if (stopped || kept.length) throw new Error(`${path} was not put back${stopped ? "" : `: ${kept[0][1]}`}. The original is in the backup, which you can restore under Settings.`);
     }
     if (scan.id === id) await scanAgain([path]);
     notice(`${path} is as it was before.`);
   } catch (error) {
     complain(error);
+  } finally {
+    dismiss();
   }
 }
 

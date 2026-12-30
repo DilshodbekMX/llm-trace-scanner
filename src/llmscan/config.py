@@ -184,6 +184,12 @@ def load(root: Path) -> Config:
         raise ConfigError(f"{CONFIG_NAME}: {e}") from None
 
 
+def to_json(data: Any) -> str:
+    """JSON that people can read. Names of files that are not valid text are only possible with escapes."""
+    text = json.dumps(data, indent=2, ensure_ascii=False)
+    return (json.dumps(data, indent=2) if re.search("[\ud800-\udfff]", text) else text) + "\n"
+
+
 def write_atomic(path: Path, text: str) -> None:
     temporary = path.with_name(f".{path.name}.{os.getpid()}.tmp")
     try:
@@ -198,7 +204,7 @@ def save(root: Path, changes: dict) -> Path:
     data = {**(read_raw(root) or {}), **changes}
     parse(data)
     path = root / CONFIG_NAME
-    write_atomic(path, json.dumps(data, indent=2, ensure_ascii=False) + "\n")
+    write_atomic(path, to_json(data))
     return path
 
 
@@ -239,13 +245,17 @@ def baseline_lines(root: Path) -> list[str]:
     return [line for line in lines if line and not line.startswith("#")]
 
 
+# What the name of a file can have, but not a line of the baseline: line breaks, bytes that are no text, and a first character that means something else.
+_NOT_IN_A_LINE = re.compile("^[\\s#]|[\n\r\v\f\x1c-\x1e\x85\u2028\u2029\ud800-\udfff]")
+
+
 def extend_baseline(root: Path, findings: Iterable[tuple[str, str]]) -> list[str]:
     """Add findings to the baseline without touching the lines already there. Returns the new lines."""
     current = _read_baseline(root)
     if current is None:
         current = BASELINE_HEADER
     known = Baseline(current.splitlines())
-    new = sorted({f"{p}:{rule}" for p, rule in findings if not known.covers(p, rule)})
+    new = sorted({f"{_NOT_IN_A_LINE.sub('?', p)}:{rule}" for p, rule in findings if not known.covers(p, rule)})
     if current and not current.endswith("\n"):
         current += "\n"
     write_atomic(root / BASELINE_NAME, current + "".join(line + "\n" for line in new))
